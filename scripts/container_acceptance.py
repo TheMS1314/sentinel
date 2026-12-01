@@ -466,6 +466,19 @@ sink = compose(
     "import urllib.request,ssl;print(urllib.request.urlopen('https://alerts:8443/',context=ssl.create_default_context(cafile='/certs/server.crt')).read().decode())",
 )
 check("https_sink_received_unique_event", json.loads(sink)["unique_events"] > 0)
+notification = http("/api/ops/alerts/check", {"check_id": str(uuid.uuid4())})
+check("notification_check_queued_without_payment", notification[0] == 200)
+alert_path = "/api/ops/alerts/" + notification[1]["event_id"]
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    state, alert = http(alert_path)
+    if state == 200 and alert["state"] == "delivered":
+        break
+    time.sleep(1)
+check(
+    "notification_check_delivery_confirmed",
+    state == 200 and alert["state"] == "delivered" and bool(alert["delivered_at"]),
+)
 check("protected_operational_metrics", http("/api/ops/metrics")[0] == 200)
 # The actual background worker persists a missing-credential result, never a
 # fabricated clean rating. Two replicas share one leased binding and schedule.

@@ -14,6 +14,35 @@ from app.core.env import load_env
 TARGETS = ("model", "razorpay_test", "recorded_future", "riskrecon")
 
 
+def preflight(target):
+    provider = os.environ.get("LLM_PROVIDER", "openrouter").lower()
+    model_key = {
+        "anthropic": "ANTHROPIC_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+    }.get(provider)
+    required = {
+        "model": ("LLM_MODEL", model_key),
+        "razorpay_test": ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET"),
+        "recorded_future": ("RECORDED_FUTURE_API_TOKEN", "SENTINEL_PROBE_DOMAIN_ID"),
+        "riskrecon": ("RISKRECON_API_TOKEN", "SENTINEL_PROBE_RISKRECON_TOE"),
+    }
+    missing = [
+        name
+        for name in required[target]
+        if name and not os.environ.get(name, "").strip()
+    ]
+    invalid = []
+    if target == "model" and model_key is None:
+        invalid.append("LLM_PROVIDER")
+    if target == "razorpay_test":
+        key = os.environ.get("RAZORPAY_KEY_ID", "")
+        if key and not key.startswith("rzp_test_"):
+            invalid.append("RAZORPAY_KEY_ID")
+    return dict(
+        missing=missing, invalid=invalid, inputs_present=not (missing or invalid)
+    )
+
+
 def probe(target, execute=False):
     if target not in TARGETS:
         raise ValueError("Unsupported integration target")
@@ -25,7 +54,9 @@ def probe(target, execute=False):
     }
     if not execute:
         return dict(
-            result, reason="Explicit --execute opt-in required; no request sent"
+            result,
+            reason="Explicit --execute opt-in required; no request sent",
+            configuration=preflight(target),
         )
     try:
         if target == "model":

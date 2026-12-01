@@ -185,6 +185,8 @@ def threshold_report(calibration, test):
 
     def metrics(rows, threshold):
         usable = [r for r in rows if r.get("risk_score") is not None]
+        eligible_approvals = sum(r["expected"] == "APPROVE" for r in usable)
+        eligible_restrictions = len(usable) - eligible_approvals
         unsafe = sum(
             r["risk_score"] < threshold and r["expected"] != "APPROVE" for r in usable
         )
@@ -194,8 +196,16 @@ def threshold_report(calibration, test):
         return dict(
             scored=len(usable),
             excluded_no_score=len(rows) - len(usable),
+            eligible_approvals=eligible_approvals,
+            eligible_restrictions=eligible_restrictions,
             unsafe_approvals=unsafe,
             unnecessary_holds=holds,
+            unsafe_approval_rate=(
+                unsafe / eligible_restrictions if eligible_restrictions else None
+            ),
+            unnecessary_hold_rate=holds / eligible_approvals
+            if eligible_approvals
+            else None,
             weighted_cost=10 * unsafe + holds,
         )
 

@@ -70,7 +70,14 @@ def test_creation_is_correlated_and_reconciliation_checks_actual_response_id():
     client.client.order.fetch.return_value = order(id="order_Different123")
     with pytest.raises(ValueError):
         client.reconcile("order_Valid123", "request", 1234, "merchant")
-    client.client.order.fetch.return_value = order(status="paid")
+    paid = order(status="paid", amount_paid=1234, amount_due=0)
+    client.client.order.fetch.return_value = dict(paid, receipt="different")
+    with pytest.raises(ValueError):
+        client.reconcile("order_Valid123", "request", 1234, "merchant")
+    client.client.order.fetch.return_value = dict(paid, amount_paid=1233, amount_due=1)
+    with pytest.raises(ValueError):
+        client.reconcile("order_Valid123", "request", 1234, "merchant")
+    client.client.order.fetch.return_value = paid
     assert (
         client.reconcile("order_Valid123", "request", 1234, "merchant")["status"]
         == "captured"

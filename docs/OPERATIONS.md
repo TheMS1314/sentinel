@@ -10,4 +10,10 @@ Delivery is **at least once**. The receiver must verify HMAC-SHA256 of the raw b
 
 CI runs a disposable TLS receiver with a generated test certificate and verifies a real container-to-container signed delivery. This proves the integration path, not delivery to an actual on-call destination. No real notification recipient is configured by this repository.
 
+To verify the configured destination in a deployment, an administrator can send a synthetic notification without creating a payment or altering the dispatch guard:
+
+1. Generate a random UUIDv4. Call `POST /ops/alerts/check` with `{"check_id":"<uuid>"}` and the administrator credential. A missing destination returns HTTP 409. Reuse the same ID if the request needs retrying.
+2. Poll `GET /ops/alerts/{event_id}` with the returned event ID until it reports `delivered` or `failed`. A delivered event has a UTC delivery timestamp. The receiver sees the `notification_check` event kind.
+3. Confirm the same event ID in the actual on-call channel. Use the Operations incident workflow to record the recipient's acknowledgement and close the check. With the Compose or Kubernetes gateway, prefix both API paths with `/api`.
+
 Scheduled enrichment failures and worker stalls now produce deduplicated operational cases. Provider transport is separate from the incident-delivery loop, so a slow enrichment read does not serialize notification delivery. `sentinel_provider_refresh_attempts` reports bounded last-attempt states; `current` there describes an attempt result, not a promise that its evidence is still fresh. Financial decisions check expiry and mapping version independently. Bounded incident scans use an indexed last-check cursor so persistently open cases cannot indefinitely starve later recovery checks.

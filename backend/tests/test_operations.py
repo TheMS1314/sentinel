@@ -93,6 +93,51 @@ def test_webhook_signing_retry_and_success(db, monkeypatch):
         )
 
 
+def test_notification_check_is_auditable_and_deduplicated_without_a_payment(
+    db, monkeypatch
+):
+    client = TestClient(app)
+    headers = {"X-API-Key": "test-key-contracts"}
+    payload = {"check_id": str(uuid.uuid4())}
+    assert client.post("/ops/alerts/check", json=payload).status_code == 401
+    assert (
+        client.post("/ops/alerts/check", headers=headers, json=payload).status_code
+        == 409
+    )
+    assert db.query(AlertDelivery).count() == 0
+    configured(monkeypatch)
+    queued = client.post("/ops/alerts/check", headers=headers, json=payload)
+    assert queued.status_code == 200
+    alert = queued.json()
+    assert alert["state"] == "pending" and alert["delivered_at"] is None
+    case = db.get(Incident, alert["incident_id"])
+    event = db.get(AlertDelivery, alert["event_id"])
+    assert not case.condition_active
+    assert event.payload["kind"] == "notification_check"
+    assert event.payload["entity_id"] == payload["check_id"]
+    with patch("app.core.operations.requests.Session") as session:
+        sink = session.return_value.__enter__.return_value
+        sink.post.return_value.__enter__.return_value.status_code = 204
+        assert deliver_one(db)
+
+    resolved = client.post(
+        "/ops/incidents/" + case.incident_id,
+        headers=headers,
+        json=dict(expected_version=1, state="resolved", reason="Receiver confirmed"),
+    )
+    assert resolved.status_code == 200
+    repeated = client.post("/ops/alerts/check", headers=headers, json=payload).json()
+    assert repeated["event_id"] == alert["event_id"]
+    assert repeated["state"] == "delivered" and repeated["delivered_at"]
+    assert (
+        client.get("/ops/alerts/" + alert["event_id"], headers=headers).json()
+        == repeated
+    )
+    db.refresh(case)
+    assert case.state == "resolved"
+    assert db.query(AlertDelivery).count() == 1
+
+
 def test_recovered_lease_is_fenced_and_retry_budget_is_terminal(db):
     row = open_incident(
         db, "manual_review", "req_" + uuid.uuid4().hex, "warning", "review"

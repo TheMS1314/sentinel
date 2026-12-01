@@ -1,7 +1,7 @@
 """Administrator incident handling and protected low-cardinality metrics."""
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import Field
+from pydantic import Field, UUID4
 from typing import Literal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -45,6 +45,22 @@ class ManualIncident(StrictModel):
 
 class AlertRetry(StrictModel):
     reason: str = Field(min_length=1, max_length=2000)
+
+
+class AlertCheck(StrictModel):
+    check_id: UUID4
+
+
+def alert_view(row):
+    return {
+        "event_id": row.event_id,
+        "incident_id": row.incident_id,
+        "state": row.state,
+        "attempts": row.attempts,
+        "last_error": row.last_error,
+        "created_at": utc(row.created_at).isoformat(),
+        "delivered_at": utc(row.delivered_at).isoformat() if row.delivered_at else None,
+    }
 
 
 @router.get("/summary")
@@ -167,18 +183,60 @@ def alerts(
 ):
     principal.require("admin")
     return [
-        {
-            "event_id": r.event_id,
-            "incident_id": r.incident_id,
-            "state": r.state,
-            "attempts": r.attempts,
-            "last_error": r.last_error,
-            "created_at": utc(r.created_at).isoformat(),
-        }
+        alert_view(r)
         for r in db.query(AlertDelivery)
         .order_by(AlertDelivery.created_at.desc())
         .limit(100)
     ]
+
+
+@router.post("/alerts/check")
+def check_alert_delivery(
+    body: AlertCheck,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin")
+    with agent_transaction(db, MONITOR_LOCK):
+        assert_current_principal(principal, db)
+        if endpoint() is None:
+            raise HTTPException(
+                409, "No operational notification destination configured"
+            )
+        row = open_incident(
+            db,
+            "notification_check",
+            str(body.check_id),
+            "info",
+            "Test notification. Confirm receipt through the on-call channel.",
+            once=True,
+        )
+        if row.condition_active:
+            row.condition_active = False
+            control_event(
+                db,
+                principal.subject,
+                "notification_check",
+                row.incident_id,
+                None,
+                incident_view(row),
+            )
+        db.flush()
+        event = db.query(AlertDelivery).filter_by(incident_id=row.incident_id).one()
+        return alert_view(event)
+
+
+@router.get("/alerts/{event_id}")
+def get_alert(
+    event_id: ID,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin")
+    event = db.get(AlertDelivery, event_id)
+    if event is None:
+        raise HTTPException(404, "Unknown alert")
+    return alert_view(event)
 
 
 @router.post("/alerts/{event_id}/retry")

@@ -38,4 +38,6 @@ The experiment runs chronological calibration/test splits in separate processes 
 
 The checked-in tests use constructed cases to verify chronology, independent adjudication, replay, leakage rejection and ablation orchestration. Representative adjudicated data, blinded review, suitable sample sizes, real class prevalence and repeated live-model evaluations remain external requirements. No synthetic result establishes real fraud accuracy or safe production thresholds.
 
+The proposal reports the count of eligible scored approvals and restrictions for each split. The unsafe approval rate divides unsafe approvals by eligible restrictions. The unnecessary hold rate divides unnecessary holds by eligible approvals. A missing class is reported with a null rate, so a single-class split cannot imply zero errors for a class it never observed.
+
 Private JSON reports are now encoded before touching an existing output, written to an owner-only temporary file, flushed, and atomically replaced. Permissions are restrictive before any private bytes are written. Failed serialization/replacement retains the prior report, temporary files are removed, and a symlink at the final output path is replaced without overwriting its target. This applies to curation, experiments, evaluation reports and integration-probe artifacts.

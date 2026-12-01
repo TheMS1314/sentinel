@@ -28,3 +28,15 @@ The [November 17 implementation run](https://github.com/TheMS1314/sentinel/actio
 | Quotas could vary per replica | The production profile uses a shared Redis quota and rejects API work when Redis is unavailable. [Redis tests](../backend/tests/test_rate_limit_shared.py) check enforcement and retry timing. [Compose acceptance](../scripts/container_acceptance.py) checks quota outage and recovery. |
 | Production credential authority was incomplete | PostgreSQL stores scoped credential authority. [Authority tests](../backend/tests/test_shared_authority.py) cover rotation, revocation, expiry and queued work. Customer sign-in through a deployment identity provider is optional under G01. |
 | Human review had no path into evaluation | The [feedback workflow](FEEDBACK_EVALUATION.md) exports review cases for independent labeling, replays observed ledger state and evaluates threshold proposals on later cases. Representative labels and live model evidence remain under G07. Policy and model behavior change only through a separate reviewed update. |
+
+## Release verification follow-up
+
+| Gate | Repository follow-up | Evidence still needed |
+|---|---|---|
+| G01 | Shared credential enforcement remains covered by the authority and replica suites. | SSO or MFA if the deployment requires end-user sign-in. |
+| G02 | Creation and reconciliation both verify the deterministic receipt on Sentinel-issued test orders. Reconciliation records full capture only when the reported amount paid matches the reservation and no balance is due. | Acquirer-certified merchant identity and real settlement support. |
+| G03 | A [synthetic notification check](OPERATIONS.md) exercises the configured destination via the same signed, durable worker as real incidents. | A test delivery and matching acknowledgement from the actual on-call channel. |
+| G04 | The [no-network preflight](INTEGRATION_VERIFICATION.md) reports missing feed credentials or probe entities by name. | Authorized entities, licensed credentials and real responses for enabled feeds. |
+| G05 | The Kind application drill asserts that a non-gateway pod on another worker cannot connect to the API port. | Network policy enforcement on the chosen platform, plus the managed-service failover and recovery drills. |
+| G06 | The same preflight flags incomplete model and test-payment configuration and rejects a live payment key format as invalid input. | Successful model and Razorpay TEST contract runs with approved credentials. |
+| G07 | Threshold reports include class denominators and show an undefined error rate when a class has no scored examples. | Independently labeled, representative evidence for the intended workload. |

@@ -16,6 +16,11 @@ def valid_reference(value):
     )
 
 
+def order_receipt(request_id):
+    # Razorpay limits receipts to 40 characters.
+    return hashlib.sha256(request_id.encode()).hexdigest()[:40]
+
+
 def validate_order(order, request_id, amount_paise, *, order_id=None, merchant_id=""):
     """Provider output must agree with the durable request, never supply authority."""
     if (
@@ -25,6 +30,7 @@ def validate_order(order, request_id, amount_paise, *, order_id=None, merchant_i
         or type(order.get("amount")) is not int
         or order["amount"] != amount_paise
         or order.get("currency") != "INR"
+        or order.get("receipt") != order_receipt(request_id)
         or order.get("status") not in ("created", "attempted", "paid")
         or not isinstance(order.get("notes"), dict)
         or order["notes"].get("sentinel_request_id") != request_id
@@ -33,6 +39,13 @@ def validate_order(order, request_id, amount_paise, *, order_id=None, merchant_i
         raise ValueError(
             "Provider order does not match the reserved request or known schema"
         )
+    if order["status"] == "paid" and (
+        type(order.get("amount_paid")) is not int
+        or order["amount_paid"] != amount_paise
+        or type(order.get("amount_due")) is not int
+        or order["amount_due"] != 0
+    ):
+        raise ValueError("Provider paid order does not confirm full capture")
 
 
 try:
@@ -62,14 +75,12 @@ class RazorpayGateway:
                 "order_id": f"mock_order_{request_id}",
                 "amount_paise": cents,
             }
-        # Razorpay receipt max length is 40. Stable digest retains idempotent correlation.
-        receipt = hashlib.sha256(request_id.encode()).hexdigest()[:40]
         try:
             order = self.client.order.create(
                 {
                     "amount": cents,
                     "currency": "INR",
-                    "receipt": receipt,
+                    "receipt": order_receipt(request_id),
                     "notes": dict(notes, sentinel_request_id=request_id),
                 },
                 timeout=(3.05, 10),
@@ -81,7 +92,7 @@ class RazorpayGateway:
                     cents,
                     merchant_id=notes.get("sentinel_merchant_id", ""),
                 )
-                if order["status"] != "created" or order.get("receipt") != receipt:
+                if order["status"] != "created":
                     raise ValueError("Unexpected creation response")
             except ValueError:
                 return {

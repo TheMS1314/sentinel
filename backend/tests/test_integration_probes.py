@@ -15,6 +15,25 @@ def test_unconfigured_and_no_opt_in_are_blocked(monkeypatch):
     assert probe("razorpay_test", True)["status"] == "failed"
 
 
+def test_preflight_reports_input_names_without_contacting_providers(monkeypatch):
+    monkeypatch.setenv("RECORDED_FUTURE_API_TOKEN", "private-test-value")
+    monkeypatch.delenv("SENTINEL_PROBE_DOMAIN_ID", raising=False)
+    with patch("app.core.providers.fetch") as fetch:
+        report = probe("recorded_future")
+        assert report["status"] == "blocked"
+        assert report["configuration"] == {
+            "missing": ["SENTINEL_PROBE_DOMAIN_ID"],
+            "invalid": [],
+            "inputs_present": False,
+        }
+        assert "private-test-value" not in str(report)
+        monkeypatch.setenv("SENTINEL_PROBE_DOMAIN_ID", "idn:example.com")
+        assert probe("recorded_future")["configuration"]["inputs_present"]
+        fetch.assert_not_called()
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_live_prohibited")
+    assert probe("razorpay_test")["configuration"]["invalid"] == ["RAZORPAY_KEY_ID"]
+
+
 def test_mock_usage_cannot_satisfy_live_contract(monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "test-model")
     with patch("app.core.llm_client.LLMClient") as client:

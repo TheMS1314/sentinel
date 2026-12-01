@@ -280,7 +280,7 @@ def main():
         ],
         not_proven=[
             "production-profile credentials and platform certificate lifecycle",
-            "network-policy enforcement by kind CNI",
+            "network-policy enforcement in the target deployment",
             "cloud/multi-zone HA",
             "real provider contracts",
             "cross-node/zone storage failure and backup disaster recovery",
@@ -600,6 +600,34 @@ print('verified_tls_and_rejections')
             b"<html" in http("/")[1].lower(),
         )
         check("unauthenticated_api_rejected", http("/api/auth/me", key="")[0] == 401)
+        # The gateway just worked. A non-gateway pod must be unable to open
+        # port 8000 on the other worker's API pod.
+        source, target = ready_pods("sentinel-api")
+        network_probe = """import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], 8000), timeout=2):
+        print("reachable")
+except TimeoutError:
+    print("blocked")
+"""
+        check(
+            "api_ingress_denies_non_gateway_cross_node",
+            edge.wait_for(
+                lambda: (
+                    ns(
+                        "exec",
+                        source["metadata"]["name"],
+                        "--",
+                        "python",
+                        "-c",
+                        network_probe,
+                        target["status"]["podIP"],
+                    ).strip()
+                    == b"blocked"
+                ),
+                timeout=20,
+            ),
+        )
         agent = "kube_" + uuid.uuid4().hex
         policy = dict(
             agent_id=agent,

@@ -47,10 +47,12 @@ def incident_view(row):
     }
 
 
-def open_incident(db, kind, entity, severity, summary):
+def open_incident(db, kind, entity, severity, summary, *, once=False):
     now = processing_time(db)
     fingerprint = hashlib.sha256((kind + ":" + entity).encode()).hexdigest()
     row = db.query(Incident).filter_by(fingerprint=fingerprint).first()
+    if row is not None and once:
+        return row
     notify = False
     if row is None:
         row = Incident(

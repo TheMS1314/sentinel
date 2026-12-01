@@ -111,6 +111,11 @@ def test_threshold_proposal_uses_calibration_only_and_rejects_leakage():
         first["proposal_threshold"] == second["proposal_threshold"]
         and not first["auto_applied"]
     )
+    assert first["test"]["eligible_restrictions"] == 1
+    assert first["test"]["eligible_approvals"] == 0
+    assert first["test"]["unsafe_approval_rate"] == 1
+    assert second["test"]["unsafe_approval_rate"] == 0
+    assert first["test"]["unnecessary_hold_rate"] is None
     with pytest.raises(ValueError):
         threshold_report(calibration, calibration)
     with pytest.raises(ValueError):
