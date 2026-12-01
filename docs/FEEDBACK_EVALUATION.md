@@ -26,7 +26,7 @@ PYTHONPATH=backend python -m app.eval.feedback_curation curate --exports PRIVATE
 PYTHONPATH=backend python -m app.eval.feedback_experiment --curated-dir artifacts/curated --output-dir artifacts/feedback-experiment --require-live
 ```
 
-Omit `--require-live` only for a clearly labeled synthetic/mock workflow check. A required live run fails when credentials are absent. Split membership uses trusted source event time; both splits must contain reviewed cases. Independent adjudication is recorded with source/label hashes and curator/time metadata. Curated files and reports contain private request/case data and are written with owner-only permissions; keep them out of the public repository.
+Without `--require-live`, the experiment forces mock reasoning even when provider credentials are configured. Use `--require-live` only with cases approved for that external provider. Each live run must contain at least one completed live model decision in each split and retrieval mode. Missing credentials, mock decisions, and provider failures that fall back to HOLD fail that run. Split membership uses trusted source event time and both splits must contain reviewed cases. Independent adjudication is recorded with source/label hashes and curator/time metadata. Curated files and reports contain private request/case data and are written with owner-only permissions. Keep them out of the public repository.
 
 ## Replay scope and experiments
 
@@ -39,5 +39,7 @@ The experiment runs chronological calibration/test splits in separate processes 
 The checked-in tests use constructed cases to verify chronology, independent adjudication, replay, leakage rejection and ablation orchestration. Representative adjudicated data, blinded review, suitable sample sizes, real class prevalence and repeated live-model evaluations remain external requirements. No synthetic result establishes real fraud accuracy or safe production thresholds.
 
 The proposal reports the count of eligible scored approvals and restrictions for each split. The unsafe approval rate divides unsafe approvals by eligible restrictions. The unnecessary hold rate divides unnecessary holds by eligible approvals. A missing class is reported with a null rate, so a single-class split cannot imply zero errors for a class it never observed.
+
+Each detailed report records how many evaluated cases used a valid live or mock model response, fell back after a model error, or needed no model. The configured model name describes the runtime settings. The case counts show which pathways the evaluation actually exercised.
 
 Private JSON reports are now encoded before touching an existing output, written to an owner-only temporary file, flushed, and atomically replaced. Permissions are restrictive before any private bytes are written. Failed serialization/replacement retains the prior report, temporary files are removed, and a symlink at the final output path is replaced without overwriting its target. This applies to curation, experiments, evaluation reports and integration-probe artifacts.

@@ -170,6 +170,63 @@ def test_isolated_replay_uses_observed_reservation_instead_of_reapproving_histor
     data = json.loads(report.read_text())
     assert data["predictions"][0]["actual"] == "BLOCK" and data["overall_accuracy"] == 1
     assert data["runtime"]["llm_mode"] == "mock"
+    assert data["runtime"]["reasoning_cases"]["not_needed"] == 1
+
+
+def test_live_evaluation_requires_evidence_of_a_valid_model_response(tmp_path):
+    exports, labels = example()
+    cases = curate(exports, labels, "2026-02-01T00:00:00+00:00")["calibration"]
+    deterministic = tmp_path / "deterministic.json"
+    deterministic.write_text(json.dumps(cases))
+    cases[0]["request"]["stated_intent"] = "Restock supplies for a dinner party"
+    ambiguous = tmp_path / "ambiguous.json"
+    ambiguous.write_text(json.dumps(cases))
+    script = """import sys
+from unittest.mock import patch
+
+from app.eval.eval_harness import run_eval
+from app.core.llm_client import LLMClient
+
+with patch.object(LLMClient, "complete_json", return_value={"error": "unavailable"}) as completion:
+    for path, expected, calls in (
+        (sys.argv[1], "at least one completed model decision", 0),
+        (sys.argv[2], "fallback or mock decision", 1),
+    ):
+        try:
+            run_eval(path, verbose=False)
+        except RuntimeError as exc:
+            assert expected in str(exc), str(exc)
+        else:
+            raise AssertionError("Unsupported live evaluation succeeded")
+        assert completion.call_count == calls
+
+    completion.return_value = {
+        "verdict": "HOLD",
+        "reasoning": "Authorization is unclear",
+        "confidence": 0.5,
+        "_usage": {"mode": "live"},
+    }
+    report = run_eval(sys.argv[2], verbose=False)
+    assert report["runtime"]["reasoning_cases"] == {
+        "live": 1, "mock": 0, "fallback": 0, "not_needed": 0
+    }
+    assert report["predictions"][0]["reasoning_outcome"] == "live"
+"""
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        LLM_PROVIDER="openrouter",
+        OPENROUTER_API_KEY="test-no-network",
+        SENTINEL_EVAL_REQUIRE_LIVE="1",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(deterministic), str(ambiguous)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_experiment_runs_both_time_splits_and_retrieval_ablation_in_isolated_processes(
@@ -192,8 +249,8 @@ def test_experiment_runs_both_time_splits_and_retrieval_ablation_in_isolated_pro
     env = dict(
         os.environ,
         PYTHONPATH=str(Path(__file__).resolve().parents[1]),
-        OPENROUTER_API_KEY="",
-        ANTHROPIC_API_KEY="",
+        OPENROUTER_API_KEY="test-configured-key-ignored-in-mock-run",
+        ANTHROPIC_API_KEY="test-configured-key-ignored-in-mock-run",
     )
     result = subprocess.run(
         [

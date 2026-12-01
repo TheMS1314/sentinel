@@ -21,8 +21,10 @@ Usage:
 """
 
 from __future__ import annotations
+import hashlib
 import json
 import os
+from pathlib import Path
 import sys
 import uuid
 
@@ -108,6 +110,13 @@ def _request_from_dict(
     return TransactionRequest(**d)
 
 
+def _reasoning_outcome(decision):
+    if decision.llm_mode is None:
+        return "not_needed"
+    mode = (decision.token_usage or {}).get("mode")
+    return mode if mode in ("live", "mock") else "fallback"
+
+
 def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
     if dataset_path is None:
         dataset_path = os.path.join(
@@ -115,8 +124,8 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
         )
         dataset_path = os.path.abspath(dataset_path)
 
-    with open(dataset_path) as f:
-        cases = json.load(f)
+    dataset_bytes = Path(dataset_path).read_bytes()
+    cases = json.loads(dataset_bytes)
 
     if engine.url.get_backend_name() != "sqlite" or "sentinel-eval-" not in str(
         engine.url.database
@@ -124,7 +133,8 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
         raise RuntimeError(
             "Run evaluations in a separate process against the dedicated evaluation database"
         )
-    if os.environ.get("SENTINEL_EVAL_REQUIRE_LIVE") == "1":
+    require_live = os.environ.get("SENTINEL_EVAL_REQUIRE_LIVE") == "1"
+    if require_live:
         from app.core.llm_client import LLMClient
 
         if LLMClient().mock_mode:
@@ -138,6 +148,7 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
     if not cases:
         raise ValueError("An evaluation dataset must contain cases")
     y_true, y_pred, decided_by_list, misses, predictions = [], [], [], [], []
+    reasoning_cases = dict(not_needed=0, mock=0, live=0, fallback=0)
 
     for case in cases:
         if case.get("requires_history_review"):
@@ -164,14 +175,25 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
         # so velocity/daily-total checks see it, exactly like production would.
         for h in case["history"]:
             h_req = _request_from_dict(h, agent_id, unique_suffix)
-            orchestrator.evaluate_transaction(
+            history_decision = orchestrator.evaluate_transaction(
                 policy, h_req, scenario_tag="golden_history"
             )
+            if require_live and _reasoning_outcome(history_decision) not in (
+                "not_needed",
+                "live",
+            ):
+                db.close()
+                raise RuntimeError(
+                    "Live evaluation encountered a fallback or mock history decision"
+                )
 
         request = _request_from_dict(case["request"], agent_id, unique_suffix)
         decision = orchestrator.evaluate_transaction(
             policy, request, scenario_tag="golden_eval"
         )
+
+        reasoning_outcome = _reasoning_outcome(decision)
+        reasoning_cases[reasoning_outcome] += 1
 
         predictions.append(
             dict(
@@ -181,6 +203,7 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
                 risk_score=decision.risk_score,
                 source_created_at=case.get("source_created_at"),
                 curation=case.get("curation"),
+                reasoning_outcome=reasoning_outcome,
             )
         )
         y_true.append(case["expected_verdict"])
@@ -200,7 +223,13 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
                 }
             )
 
-    db.commit()
+    db.close()
+    if require_live and (reasoning_cases["fallback"] or reasoning_cases["mock"]):
+        raise RuntimeError("Live evaluation encountered a fallback or mock decision")
+    if require_live and reasoning_cases["live"] == 0:
+        raise RuntimeError(
+            "Live evaluation requires at least one completed model decision"
+        )
 
     precision, recall, f1, support = precision_recall_fscore_support(
         y_true, y_pred, labels=VERDICT_LABELS, zero_division=0
@@ -233,9 +262,8 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
                 "app.core.llm_reasoner", fromlist=["PROMPT_VERSION"]
             ).PROMPT_VERSION,
             "retrieval": os.environ.get("SENTINEL_DISABLE_RETRIEVAL") != "1",
-            "dataset_sha256": __import__("hashlib")
-            .sha256(open(dataset_path, "rb").read())
-            .hexdigest(),
+            "dataset_sha256": hashlib.sha256(dataset_bytes).hexdigest(),
+            "reasoning_cases": reasoning_cases,
         },
         "total_cases": len(cases),
         "overall_accuracy": round(accuracy, 4),
@@ -277,7 +305,6 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
         ),
         "hold_rate": sum(p == "HOLD" for p in y_pred) / len(y_pred),
     }
-    db.close()
     if verbose:
         _print_report(report)
 
@@ -318,8 +345,13 @@ def _print_report(report: dict):
         )
     else:
         print(
-            f"\nLive provider: {report['llm_provider']}; model: {report['runtime']['model']}"
+            f"\nConfigured provider: {report['llm_provider']}. Model: {report['runtime']['model']}."
         )
+    outcomes = report["runtime"]["reasoning_cases"]
+    print(
+        f"Model decisions: {outcomes['live']} live, {outcomes['mock']} mock, "
+        f"{outcomes['fallback']} fallback, {outcomes['not_needed']} without a model."
+    )
 
     if report["misses"]:
         print(f"\n{len(report['misses'])} misses:")
@@ -334,7 +366,6 @@ def _print_report(report: dict):
 
 if __name__ == "__main__":
     import argparse
-    from pathlib import Path
 
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset", nargs="?")

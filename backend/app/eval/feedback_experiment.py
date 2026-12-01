@@ -44,6 +44,9 @@ def main():
                 SENTINEL_DISABLE_RETRIEVAL="0" if retrieval else "1",
                 SENTINEL_EVAL_REQUIRE_LIVE="1" if a.require_live else "0",
             )
+            if not a.require_live:
+                # Empty values take precedence over .env in the child process.
+                env.update(OPENROUTER_API_KEY="", ANTHROPIC_API_KEY="")
             process = subprocess.run(
                 [
                     sys.executable,

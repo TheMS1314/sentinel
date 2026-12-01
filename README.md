@@ -124,7 +124,7 @@ PYTHONPATH=backend .venv/bin/python -m app.fuzz.run
 PYTHONPATH=backend .venv/bin/python -m app.loadtest.run --requests 100 --workers 4 --agents 10
 ```
 
-Evaluation, fuzzing, and the pipeline benchmark run in separate processes against disposable databases and mock payment gateways. Model runtime/mode and dataset fingerprint are recorded. To require an actual model, configure its key/model and set `SENTINEL_EVAL_REQUIRE_LIVE=1`. To compare retrieval, repeat the same evaluation with `SENTINEL_DISABLE_RETRIEVAL=1` and archive both outputs. The project does not claim retrieval benefit without such evidence.
+Evaluation, fuzzing, and the pipeline benchmark run in separate processes against disposable databases and mock payment gateways. The evaluator records model settings, actual model outcomes, and a dataset fingerprint. Set `SENTINEL_EVAL_REQUIRE_LIVE=1` with model credentials to require at least one successful live model response and reject fallbacks. The [curated feedback experiment](docs/FEEDBACK_EVALUATION.md) defaults to mock reasoning and requires an explicit live opt-in. To compare retrieval, repeat the same evaluation with `SENTINEL_DISABLE_RETRIEVAL=1` and archive both outputs. The project does not claim retrieval benefit without such evidence.
 
 Current refreshed offline reports: golden **89/89**, synthetic prevalence **500/500**, hard **14/16** with conservative mock reasoning, fuzz **187 cases / zero selected invariant violations**. The two hard-set misses are conservative holds where constructed labels expected approval. These are not real-world fraud-detection rates or live-model quality measurements.
 
