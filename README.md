@@ -2,6 +2,8 @@
 
 Sentinel evaluates proposed agent purchases against an owner-configured policy, records its decision, and produces **APPROVE**, **HOLD**, or **BLOCK**. It is a test-payment research/demo application, not a production banking service.
 
+[Shadow Mode and historical replay](docs/SHADOW.md) compares policy snapshots against CSV files or a mirrored stream in an isolated advisory worker.
+
 ## Decision flow
 
 ```mermaid
