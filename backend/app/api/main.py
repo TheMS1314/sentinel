@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from app.api.shadow import ReplayInput, compare
 from app.core.http_limits import RequestLimitsMiddleware
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload, selectinload
@@ -595,6 +596,27 @@ def get_latest_policy(
         "policy": policy.to_dict(),
         "version": policy.version,
     }
+
+
+@secured.post("/shadow/replay")
+def shadow_replay(
+    body: ReplayInput,
+    response: Response,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin", "owner")
+    require_agent(principal, body.agent_id, db)
+    policy = load_policy(body.agent_id, db)
+    if policy.agent_id != body.agent_id or (
+        principal.role == "owner" and policy.owner_human_id != principal.owner_id
+    ):
+        raise HTTPException(403, "Policy outside credential scope")
+    db.rollback()  # Release the read connection while the child runs.
+    report = compare(body, policy)
+    assert_current_principal(principal, db)
+    response.headers["Cache-Control"] = "no-store"
+    return report
 
 
 @secured.get("/policies/{agent_id}/budget")

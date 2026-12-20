@@ -54,6 +54,7 @@ function qs(params) {
 }
 
 export const api = {
+  replay: body => request("/shadow/replay", { method: "POST", body: JSON.stringify(body) }),
   listMerchants: () => request("/merchants"),
   saveMerchant: (body) => request("/merchants", {method:"POST",body:JSON.stringify(body)}),
   providers: () => request('/providers'),

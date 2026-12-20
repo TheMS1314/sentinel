@@ -5,6 +5,7 @@ recreates/stops containers. It requires an explicit acceptance environment flag.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,76 @@ policy = {
     "time_window_end": 23,
 }
 check("policy_create", http("/api/policies", policy)[0] == 200)
+
+
+def check_shadow():
+    image = "sentinel-shadow-" + uuid.uuid4().hex
+    backend = ROOT / "backend"
+    subprocess.run(
+        ["docker", "build", "-f", "Dockerfile.shadow", "-t", image, "."],
+        cwd=backend,
+        check=True,
+        timeout=180,
+    )
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--memory",
+                "256m",
+                "--pids-limit",
+                "32",
+                "--tmpfs",
+                "/out:rw,noexec,nosuid,size=16m,uid=10001,gid=10001,mode=0700",
+                "-v",
+                f"{backend}/examples/shadow:/in:ro",
+                image,
+                "/in/events.csv",
+                "/in/baseline.json",
+                "/in/candidate.json",
+                "/out/result.json",
+                "--mode",
+                "sequence",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        summary = json.loads(result.stdout)
+        check("shadow_no_network", summary["advisory_only"] and summary["changed"] == 2)
+    finally:
+        subprocess.run(["docker", "image", "rm", image], check=True, timeout=30)
+    status, saved = http("/api/policies/" + agent)
+    check("shadow_policy", status == 200)
+    header = (backend / "examples/shadow/events.csv").read_text().splitlines()[0]
+    row = f"1,shadow1,{agent},2026-01-01T00:00:00Z,m1,AcceptanceShop,grocery,100,INR,buy weekly groceries,0,0,1440,CLEAR,APPROVE"
+    status, result = http(
+        "/api/shadow/replay",
+        dict(
+            agent_id=agent,
+            policy_id=saved["policy_id"],
+            version=saved["version"],
+            transaction_minor=50,
+            daily_minor=10000000,
+            dataset=base64.b64encode((header + "\n" + row + "\n").encode()).decode(),
+        ),
+    )
+    check(
+        "shadow_dashboard_api",
+        status == 200 and result["advisory_only"] and result["changed"] == 1,
+    )
+
+
+check_shadow()
 
 
 def purchase(rid=None):

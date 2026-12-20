@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Activity, ShieldCheck, BarChart3 } from "lucide-react";
 import { api } from "./api";
 import ProviderConnections from "./components/ProviderConnections";
+import ShadowReplay from "./components/ShadowReplay";
 import Operations from "./components/Operations";
 import MerchantDirectory from "./components/MerchantDirectory";
 import AccessControl from "./components/AccessControl";
@@ -24,6 +25,7 @@ const TABS = [
   { id: "ops", label: "Operations", Icon: ShieldCheck },
   { id: "feed", label: "Live feed", Icon: Activity },
   { id: "policy", label: "Policy", Icon: ShieldCheck },
+  { id: "shadow", label: "Shadow", Icon: BarChart3 },
   { id: "eval", label: "Evaluation", Icon: BarChart3 },
   { id: "merchants", label: "Merchants", Icon: ShieldCheck },
   { id: "access", label: "Access", Icon: ShieldCheck },
@@ -294,7 +296,7 @@ export function Dashboard({ identity, onLogout }) {
   return (
     <div className="min-h-screen bg-bg bg-[radial-gradient(ellipse_80%_50%_at_50%_-20%,var(--bg-glow),transparent)]">
       <header className="sticky top-0 z-10 backdrop-blur-sm bg-bg/90 border-b border-border">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap gap-2 items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="relative flex items-center justify-center w-8 h-8 rounded-md bg-approve/10 border border-approve/20">
               <div className="w-2 h-2 rounded-full bg-approve animate-pulsedot" />
@@ -307,8 +309,11 @@ export function Dashboard({ identity, onLogout }) {
           <div className="flex items-center gap-3">
             <button onClick={onLogout} className="text-xs text-textmuted">Sign out ({identity.subject})</button>
             <AgentSelector agents={agents} selectedAgentId={selectedAgentId} onSelect={setSelectedAgentId} />
-            <nav className="flex gap-1 bg-surface2/60 p-1 rounded-lg border border-border">
-              {TABS.filter(t => (t.id !== "policy" || ["admin", "owner"].includes(identity.role)) && (!["risk", "access", "ops", "providers"].includes(t.id) || identity.role === "admin")).map((t) => {
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          </div>
+        </div>
+            <nav className="max-w-6xl mx-auto px-4 pb-2 flex gap-1 overflow-x-auto whitespace-nowrap">
+              {TABS.filter(t => (!["policy", "shadow"].includes(t.id) || ["admin", "owner"].includes(identity.role)) && (!["risk", "access", "ops", "providers"].includes(t.id) || identity.role === "admin")).map((t) => {
                 const active = tab === t.id;
                 return (
                   <button
@@ -326,9 +331,6 @@ export function Dashboard({ identity, onLogout }) {
                 );
               })}
             </nav>
-            <ThemeToggle theme={theme} onToggle={toggleTheme} />
-          </div>
-        </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-6 py-8 flex flex-col gap-7">
@@ -391,6 +393,11 @@ export function Dashboard({ identity, onLogout }) {
           </div>
         )}
 
+        {tab === "shadow" && ["admin", "owner"].includes(identity.role) && (
+          <ShadowReplay key={JSON.stringify([selectedAgentId, policy?.policy?.policy_id])}
+            policy={policy?.policy?.agent_id === selectedAgentId ? policy.policy : null}
+            onRefresh={refreshPolicy} />
+        )}
         {tab === "eval" && <EvalResults report={evalReport} />}
         {tab === "providers" && identity.role === "admin" && <ProviderConnections />}
         {tab === "ops" && identity.role === "admin" && <Operations />}
