@@ -1,0 +1,167 @@
+"""Monthly INR commitments, aggregated from the existing payment ledger."""
+
+from collections import Counter
+from datetime import timezone
+
+from sqlalchemy import func, text, or_
+from app.core.intelligence import control_event, processing_time
+from app.core.validation import paise, utc_timestamp
+from app.models.db import (
+    BudgetPlan,
+    PolicyRecord,
+    TransactionRecord,
+    PaymentRecord,
+    Team,
+)
+
+
+def lock_organization(db, organization_id):
+    """Called inside an existing agent_transaction. Never commit here.
+
+    Two-key advisory locks are separate from the single-key agent locks.
+    SQLite unit tests already hold the process-wide transaction lock.
+    """
+    if db.bind.dialect.name == "postgresql":
+        if db.connection().get_isolation_level() != "READ COMMITTED":
+            raise RuntimeError("Shared budgets require READ COMMITTED")
+        db.execute(
+            text(
+                "SELECT pg_advisory_xact_lock(hashtext('sentinel.budget'),hashtext(:org))"
+            ),
+            {"org": organization_id},
+        )
+
+
+def organization_for_policy(db, policy):
+    owner = policy.owner_human_id
+    if not owner.startswith("orgteam:"):
+        return None
+    team = db.get(Team, owner)
+    if team is None:
+        raise ValueError("Managed policy has no team")
+    return team.organization_id
+
+
+def latest(db, org):
+    return (
+        db.query(BudgetPlan)
+        .filter_by(organization_id=org)
+        .order_by(BudgetPlan.version.desc())
+        .first()
+    )
+
+
+def month_now(db):
+    return processing_time(db).astimezone(timezone.utc).strftime("%Y-%m")
+
+
+def totals(db, org, month, teams):
+    """Count open exposure even across rollover. Captures stay in the reservation month."""
+    # A policy revision must never multiply spend. Agent ownership is immutable.
+    owners = (
+        db.query(PolicyRecord.agent_id, PolicyRecord.owner_human_id)
+        .join(Team, Team.team_id == PolicyRecord.owner_human_id)
+        .filter(Team.organization_id == org)
+        .distinct()
+        .subquery()
+    )
+    day = func.coalesce(PaymentRecord.budget_day, TransactionRecord.requested_at_iso)
+    rows = (
+        db.query(
+            owners.c.owner_human_id,
+            owners.c.agent_id,
+            func.sum(PaymentRecord.amount_paise),
+        )
+        .select_from(PaymentRecord)
+        .join(
+            TransactionRecord, TransactionRecord.request_id == PaymentRecord.request_id
+        )
+        .join(owners, owners.c.agent_id == TransactionRecord.agent_id)
+        .filter(
+            or_(
+                PaymentRecord.state.in_(
+                    ("pending", "processing", "unknown", "created")
+                ),
+                PaymentRecord.state.in_(("captured", "mock"))
+                & day.startswith(month + "-"),
+            )
+        )
+        .group_by(owners.c.owner_human_id, owners.c.agent_id)
+    )
+    result = {
+        "organization": 0,
+        "departments": Counter(),
+        "teams": Counter(),
+        "agents": Counter(),
+    }
+    for team, agent, amount in rows:
+        value = int(amount)
+        result["organization"] += value
+        result["teams"][team] += value
+        result["agents"][agent] += value
+        if team in teams:
+            result["departments"][teams[team]["department"]] += value
+    return result
+
+
+def shared_check(db, org, policy, request, actor, *, journal):
+    """Check all levels under the organization lock until reservation commit."""
+    if org is None:
+        return None
+    # Only serialize the last spending decision, never the risk or semantic work.
+    lock_organization(db, org)
+    stamp = utc_timestamp(request.requested_at_iso)
+    if stamp.strftime("%Y-%m-%dT%H") != processing_time(db).astimezone(
+        timezone.utc
+    ).strftime("%Y-%m-%dT%H"):
+        return "budget_clock"
+    plan = latest(db, org)
+    team_id = policy.owner_human_id
+    if plan is None or team_id not in plan.limits["teams"]:
+        return "budget_unassigned"
+    limits = plan.limits
+    team = limits["teams"][team_id]
+    department = team["department"]
+    month = utc_timestamp(request.requested_at_iso).strftime("%Y-%m")
+    spend = totals(db, org, month, limits["teams"])
+    amount = paise(request.amount)
+    checks = [
+        ("organization", limits["organization"], spend["organization"]),
+        (
+            "department",
+            limits["departments"][department],
+            spend["departments"][department],
+        ),
+        ("team", team["limit"], spend["teams"][team_id]),
+        ("agent", team["per_agent"], spend["agents"][request.agent_id]),
+    ]
+    failure = next(
+        ("budget_" + name for name, limit, used in checks if used + amount > limit),
+        None,
+    )
+    if journal:
+        control_event(
+            db,
+            actor,
+            "shared_budget_check",
+            request.request_id,
+            None,
+            dict(
+                organization_id=org,
+                team_id=team_id,
+                department=department,
+                version=plan.version,
+                month=month,
+                amount_paise=amount,
+                result=failure or "reserved",
+            ),
+        )
+    return failure
+
+
+def rejection(code):
+    if code == "budget_clock":
+        return "UTC hour changed while checking limits. Re-evaluate with the current clock."
+    if code == "budget_unassigned":
+        return "A shared budget must be assigned before approval"
+    return f"Monthly {code.removeprefix('budget_')} spending limit exceeded"

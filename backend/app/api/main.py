@@ -1360,8 +1360,10 @@ def record_provider_event(raw, signature, event_id):
 
 
 from app.api.organizations import router as organization_router
+from app.api.budgets import router as budget_router
 
 app.include_router(organization_router)
+app.include_router(budget_router)
 app.include_router(secured)
 from app.api.risk import router as risk_router
 

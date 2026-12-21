@@ -6,6 +6,7 @@ from sqlalchemy import text
 
 IMMUTABLE = (
     "organizations",
+    "budget_plans",
     "teams",
     "transactions",
     "review_events",
@@ -212,6 +213,7 @@ def validate_tenant_reads(db):
     protected = {
         "teams",
         "organizations",
+        "budget_plans",
         "policies",
         "merchant_identities",
         "transactions",

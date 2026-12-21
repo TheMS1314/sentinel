@@ -54,6 +54,7 @@ class PolicyRecord(Base):
     __tablename__ = "policies"
     __table_args__ = (
         UniqueConstraint("agent_id", "version", name="uq_policy_agent_version"),
+        Index("ix_policies_owner_agent", "owner_human_id", "agent_id"),
         Index(
             "uq_policy_active",
             "agent_id",
@@ -461,3 +462,16 @@ def bind_database_scope(session, transaction, connection):
         text("SET LOCAL sentinel.scope = :scope"),
         {"scope": json.dumps(context)},
     )
+
+
+class BudgetPlan(Base):
+    """Immutable monthly limits. A publication never clears existing commitments."""
+
+    __tablename__ = "budget_plans"
+    organization_id = Column(
+        String, ForeignKey("organizations.organization_id"), primary_key=True
+    )
+    version = Column(Integer, primary_key=True)
+    limits = Column(JSON, nullable=False)
+    published_by = Column(String, nullable=False)
+    published_at = Column(DateTime, nullable=False, default=now_utc)

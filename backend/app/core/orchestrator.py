@@ -23,6 +23,7 @@ from app.core.behavioral_baseline import BehavioralBaseline
 from app.core.risk_score import RiskScorer
 from app.core.validation import validate_request, validate_policy, paise, utc_timestamp
 from app.core.locking import agent_transaction
+from app.core.budgets import organization_for_policy, shared_check, rejection
 from app.core.intelligence import utc
 from app.core.settings import deployment_dispatch_paused, integer
 from app.core.merchant_identity import resolve as resolve_merchant, dispatch_binding
@@ -258,7 +259,8 @@ class SentinelOrchestrator:
                     )
                 decision = decision_from_record(existing.decision)
             else:
-                if actor_id != "internal":
+                org = organization_for_policy(self.db, policy)
+                if actor_id != "internal" or org is not None:
                     # Use the processing clock AFTER the agent lock. Queue order and
                     # clock skew cannot hide an already reserved concurrent purchase.
                     now = (
@@ -344,6 +346,21 @@ class SentinelOrchestrator:
                         decision.reasons.extend(report["signals"])
                         decision.checked_rules.append("risk_intelligence")
                         decision.decided_by = "risk_intelligence"
+                if decision.verdict == "APPROVE" and org is not None:
+                    failure = shared_check(
+                        self.db, org, policy, request, actor_id, journal=execute_payment
+                    )
+                    if failure:
+                        decision.verdict = (
+                            "HOLD"
+                            if failure in ("budget_unassigned", "budget_clock")
+                            else "BLOCK"
+                        )
+                        decision.reasons = [rejection(failure)]
+                        decision.checked_rules.append(failure)
+                        decision.decided_by = "shared_budget"
+                    else:
+                        decision.checked_rules.append("shared_budget")
                 decision.policy_id, decision.policy_version = (
                     policy.policy_id,
                     policy.version,
@@ -524,11 +541,13 @@ class SentinelOrchestrator:
                         for k in TransactionRequest.__dataclass_fields__
                     }
                 )
+                org = organization_for_policy(self.db, policy)
                 # At review time current UTC clock controls budget/day/time in production.
                 import os
 
                 if (
-                    reviewer_id != "internal"
+                    org is not None
+                    or reviewer_id != "internal"
                     or os.environ.get("SENTINEL_ENV") == "production"
                 ):
                     now = processing_time(self.db)
@@ -556,6 +575,11 @@ class SentinelOrchestrator:
                 current_intelligence = assess(self.db, policy, request)
                 if current_intelligence["recommendation"] == "BLOCK":
                     raise ConflictError("Current threat intelligence rejects approval")
+                failure = shared_check(
+                    self.db, org, policy, request, reviewer_id, journal=True
+                )
+                if failure:
+                    raise ConflictError(rejection(failure))
                 self.db.add(
                     PaymentRecord(
                         request_id=request_id,

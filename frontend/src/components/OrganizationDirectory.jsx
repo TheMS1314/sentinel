@@ -1,3 +1,4 @@
+import BudgetEditor from "./BudgetEditor";
 import {useEffect, useState} from "react";
 import {api} from "../api";
 
@@ -66,6 +67,7 @@ export default function OrganizationDirectory({onAssign, disabled}) {
             <p className="break-all font-mono text-xs">{t.team_id}</p></div>
           <button className={button} onClick={() => onAssign(t.team_id, org.name + " / " + t.name)}>Add member</button>
         </div>)}
+      {org.teams.length > 0 && <BudgetEditor key={selected + ":" + org.teams.length} org={org}/> }
       </>}
     </fieldset>
     {error && <p className="text-block" role="alert">{error}</p>}

@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0009_teams"
+SCHEMA_REVISION = "0010_shared_budgets"

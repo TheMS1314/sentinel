@@ -643,6 +643,36 @@ def tenant_acceptance():
             key=key,
         )
         check(f"team_policy_{index}", status == 200)
+        budget_url = "/api/organizations/" + org["organization_id"] + "/budget"
+        proposal = dict(
+            expected_version=0,
+            organization=10000,
+            departments={"research": 8000},
+            teams={scope: dict(department="research", limit=6000, per_agent=5000)},
+        )
+        check(
+            f"budget_owner_denied_{index}",
+            http(budget_url, proposal, key=key)[0] == 403,
+        )
+        status, published = http(budget_url, proposal)
+        check(f"budget_published_{index}", status == 200 and published["version"] == 1)
+        check(f"budget_stale_version_{index}", http(budget_url, proposal)[0] == 409)
+        status, blocked = http(
+            "/api/transactions/evaluate",
+            dict(purchase(), agent_id=f"team-agent-{index}", amount=51),
+            key=key,
+        )
+        check(
+            f"budget_agent_limit_{index}",
+            status == 200
+            and blocked["verdict"] == "BLOCK"
+            and "budget_agent" in blocked["checked_rules"],
+        )
+        status, account = http(budget_url)
+        check(
+            f"budget_no_reservation_{index}",
+            status == 200 and account["committed"]["organization"] == 0,
+        )
     for index, key in enumerate(owners):
         status, visible = http("/api/organizations", key=key)
         check(
