@@ -418,3 +418,46 @@ class ProviderEvidence(Base):
     expires_at = Column(DateTime, nullable=False)
     response_hash = Column(String, nullable=True)
     error = Column(String, nullable=True)
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    organization_id = Column(String, primary_key=True)
+    name = Column(String, nullable=False, unique=True)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=now_utc)
+
+
+class Team(Base):
+    __tablename__ = "teams"
+    team_id = Column(String, primary_key=True)
+    organization_id = Column(
+        String, ForeignKey("organizations.organization_id"), nullable=False
+    )
+    name = Column(String, nullable=False)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=now_utc)
+    __table_args__ = (UniqueConstraint("organization_id", "name"),)
+
+
+@event.listens_for(SessionLocal, "after_begin")
+def bind_database_scope(session, transaction, connection):
+    """SET LOCAL expires at commit/rollback, including on pooled connections."""
+    if connection.dialect.name != "postgresql" or transaction.nested:
+        return
+    import json
+
+    principal = session.info.get("reader")
+    context = (
+        {"role": "service"}
+        if principal is None
+        else {
+            "role": "service" if principal.role == "admin" else principal.role,
+            "owner": principal.owner_id,
+            "agents": list(principal.agent_ids),
+        }
+    )
+    connection.execute(
+        text("SET LOCAL sentinel.scope = :scope"),
+        {"scope": json.dumps(context)},
+    )

@@ -78,6 +78,8 @@ def change(db, actor, body):
             .with_for_update()
             .first()
         )
+        if body.action in ("scope", "create"):
+            validate_team(db, body, row)
         if body.action == "create":
             if row is not None:
                 raise HTTPException(
@@ -151,3 +153,35 @@ def change(db, actor, body):
         if key
         else "Shared authority updated",
     }
+
+
+def validate_team(db, body, previous):
+    """One human or workload credential belongs to at most one team."""
+    from app.models.db import PolicyRecord, Team
+
+    managed = body.owner_id.startswith("orgteam:")
+    if previous and (managed or previous.owner_id.startswith("orgteam:")):
+        if previous.owner_id != body.owner_id or previous.role != body.role:
+            raise HTTPException(
+                409, "Revoke and issue a new team credential for a role or team change"
+            )
+    if managed:
+        if body.role == "admin" or db.get(Team, body.owner_id) is None:
+            raise HTTPException(422, "Select a valid team and a non-platform role")
+        if body.role != "agent" and body.agent_ids:
+            raise HTTPException(422, "Human roles have team-wide access")
+    if body.role == "agent":
+        rows = (
+            db.query(PolicyRecord.agent_id, PolicyRecord.owner_human_id)
+            .filter(
+                PolicyRecord.agent_id.in_(body.agent_ids), PolicyRecord.active.is_(True)
+            )
+            .all()
+        )
+        if managed and len(rows) != len(set(body.agent_ids)):
+            raise HTTPException(422, "Each team agent needs an active policy")
+        if any(
+            owner != body.owner_id and (managed or owner.startswith("orgteam:"))
+            for _, owner in rows
+        ):
+            raise HTTPException(422, "Agent is outside the selected team")

@@ -39,6 +39,9 @@ from app.core.auth import (
     Principal,
     require_api_key,
     require_agent,
+    agent_policies,
+    reader_session,
+    require_known_team,
     authenticate,
     principal_for_subject,
     validate_authority,
@@ -289,9 +292,10 @@ async def lifespan(app):
                 os.environ.get("SENTINEL_ENV") == "production"
                 or os.environ.get("SENTINEL_REQUIRE_RESTRICTED_DB") == "1"
             ):
-                from app.ops.db_privileges import validate
+                from app.ops.db_privileges import validate, validate_tenant_reads
 
                 validate(db)
+                validate_tenant_reads(db)
             version = db.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
@@ -528,7 +532,9 @@ def scoped(query, principal, db):
     if principal.role == "admin":
         return query
     if principal.role == "agent":
-        return query.filter(TransactionRecord.agent_id.in_(principal.agent_ids))
+        return query.filter(
+            TransactionRecord.agent_id.in_(agent_policies(principal, db))
+        )
     return query.filter(
         TransactionRecord.agent_id.in_(
             db.query(PolicyRecord.agent_id).filter_by(owner_human_id=principal.owner_id)
@@ -547,6 +553,7 @@ def create_policy(
         raise HTTPException(403, "Cannot assign another owner")
     with agent_transaction(db, body.agent_id):
         assert_current_principal(principal, db)
+        require_known_team(db, body.owner_human_id)
         existing = db.query(PolicyRecord).filter_by(agent_id=body.agent_id).all()
         if any(r.owner_human_id != body.owner_human_id for r in existing):
             raise HTTPException(403, "Agent ownership cannot be reassigned")
@@ -586,7 +593,7 @@ def create_policy(
 @secured.get("/policies/{agent_id}")
 def get_latest_policy(
     agent_id: str,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     require_agent(principal, agent_id, db)
@@ -602,7 +609,7 @@ def get_latest_policy(
 def shadow_replay(
     body: ReplayInput,
     response: Response,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner")
@@ -622,7 +629,7 @@ def shadow_replay(
 @secured.get("/policies/{agent_id}/budget")
 def get_policy_budget(
     agent_id: str,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     require_agent(principal, agent_id, db)
@@ -644,11 +651,12 @@ def get_policy_budget(
 
 @secured.get("/policies")
 def list_policies(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     q = db.query(PolicyRecord).filter_by(active=True)
     if principal.role == "agent":
-        q = q.filter(PolicyRecord.agent_id.in_(principal.agent_ids))
+        q = q.filter(PolicyRecord.agent_id.in_(agent_policies(principal, db)))
     elif principal.role != "admin":
         q = q.filter_by(owner_human_id=principal.owner_id)
     return [
@@ -708,7 +716,7 @@ def list_transactions(
     verdict: Optional[str] = None,
     search: Optional[str] = Query(default=None, max_length=200),
     scenario_tag: Optional[str] = None,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     """Two modes, chosen by which params are passed:
@@ -791,7 +799,8 @@ def list_transactions(
 
 @secured.get("/transactions/scenarios")
 def list_scenario_tags(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     """Distinct scenario tags actually present, for building filter UI --
     without shipping every transaction row to the client just to
@@ -816,7 +825,7 @@ def list_scenario_tags(
 @secured.get("/transactions/summary")
 def transactions_summary(
     agent_id: Optional[str] = None,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     from sqlalchemy import func
@@ -1350,6 +1359,9 @@ def record_provider_event(raw, signature, event_id):
         return {"status": "recorded"}
 
 
+from app.api.organizations import router as organization_router
+
+app.include_router(organization_router)
 app.include_router(secured)
 from app.api.risk import router as risk_router
 
@@ -1373,7 +1385,8 @@ app.include_router(providers_router)
     dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
 )
 def feedback_cases(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "reviewer")
     q = (

@@ -5,6 +5,8 @@ from psycopg2 import sql
 from sqlalchemy import text
 
 IMMUTABLE = (
+    "organizations",
+    "teams",
     "transactions",
     "review_events",
     "provider_events",
@@ -203,3 +205,31 @@ if __name__ == "__main__":
         os.environ.get("SENTINEL_RUNTIME_DB_PASSWORD", ""),
     )
     print("Runtime database grants applied; no credential was printed")
+
+
+def validate_tenant_reads(db):
+    """Check that row security actually applies to the deployed runtime role."""
+    protected = {
+        "teams",
+        "organizations",
+        "policies",
+        "merchant_identities",
+        "transactions",
+        "decisions",
+        "payments",
+        "review_events",
+        "intelligence_assessments",
+    }
+    enabled = set(
+        db.execute(
+            text("""
+        SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_policy p ON p.polrelid=c.oid
+        WHERE n.nspname='public' AND row_security_active(c.oid)
+        GROUP BY c.relname HAVING count(*)=2 AND
+        bool_and(p.polname IN ('service_access','scoped_reads'))
+    """)
+        ).scalars()
+    )
+    if not protected.issubset(enabled):
+        raise RuntimeError("Tenant row security is incomplete for this runtime role")

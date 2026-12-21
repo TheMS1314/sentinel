@@ -8,6 +8,7 @@ from app.core.auth import (
     require_agent,
     assert_current_principal,
 )
+from app.core.auth import reader_session
 from app.core.rate_limit import enforce_rate_limit
 from app.core.intelligence_schemas import MerchantProfileIn, IndicatorIn, GuardIn
 from app.core.intelligence import (
@@ -204,7 +205,7 @@ def save_indicator(
 @router.get("/assessments/{request_id}")
 def assessment(
     request_id: str,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     tx = db.query(TransactionRecord).filter_by(request_id=request_id).first()
