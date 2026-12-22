@@ -643,6 +643,93 @@ def tenant_acceptance():
             key=key,
         )
         check(f"team_policy_{index}", status == 200)
+        budget_url = "/api/organizations/" + org["organization_id"] + "/budget"
+        proposal = dict(
+            expected_version=0,
+            organization=10000,
+            departments={"research": 8000},
+            teams={
+                scope: dict(
+                    department="research",
+                    limit=6000,
+                    per_agent=5000,
+                    approvals=dict(
+                        review_from=100,
+                        dual_from=100,
+                        escalate_minutes=5,
+                        expire_minutes=10,
+                    ),
+                )
+            },
+        )
+        check(
+            f"budget_owner_denied_{index}",
+            http(budget_url, proposal, key=key)[0] == 403,
+        )
+        status, published = http(budget_url, proposal)
+        check(f"budget_published_{index}", status == 200 and published["version"] == 1)
+        check(f"budget_stale_version_{index}", http(budget_url, proposal)[0] == 409)
+        status, blocked = http(
+            "/api/transactions/evaluate",
+            dict(purchase(), agent_id=f"team-agent-{index}", amount=51),
+            key=key,
+        )
+        check(
+            f"budget_agent_limit_{index}",
+            status == 200
+            and blocked["verdict"] == "BLOCK"
+            and "budget_agent" in blocked["checked_rules"],
+        )
+        status, account = http(budget_url)
+        check(
+            f"budget_no_reservation_{index}",
+            status == 200 and account["committed"]["organization"] == 0,
+        )
+        if index == 0:
+            status, credential = http(
+                "/api/credentials",
+                dict(
+                    subject="team-checker",
+                    action="create",
+                    expected_version=0,
+                    role="reviewer",
+                    owner_id=scope,
+                ),
+            )
+            check("approval_checker", status == 200)
+            order = dict(purchase(), agent_id="team-agent-0")
+            status, held = http("/api/transactions/evaluate", order, key=key)
+            check("approval_request", status == 200 and held["verdict"] == "HOLD")
+            rid = order["request_id"]
+            status, vote = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="APPROVE", reason="Test invoice"),
+                key=credential["credential"],
+            )
+            check(
+                "approval_persisted",
+                status == 200 and vote["status"] == "awaiting_second_approval",
+            )
+            path = "/api/ops/approval-events?request_id=" + rid
+            check("approval_delivery_owner_denied", http(path, key=key)[0] == 403)
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                status, events = http(path)
+                if status == 200 and events["counts"].get("delivered") == 2:
+                    break
+                time.sleep(1)
+            check(
+                "signed_approval_events",
+                status == 200 and events["counts"].get("delivered") == 2,
+            )
+            status, _ = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="BLOCK", reason="Close test hold"),
+            )
+            check(
+                "approval_timers_cancelled",
+                status == 200 and http(path)[1]["counts"].get("cancelled") == 2,
+            )
     for index, key in enumerate(owners):
         status, visible = http("/api/organizations", key=key)
         check(

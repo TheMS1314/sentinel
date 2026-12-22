@@ -305,6 +305,17 @@ def dispatch_authority(db, request_id):
         if decision.human_override == "APPROVE"
         else tx.submitted_by
     )
+    if decision.approval_workflow:
+        from app.core.approvals import authority_error
+
+        state = decision.approval_workflow
+        if len(state["votes"]) != state["required"] or processing_time(
+            db
+        ) >= datetime.fromisoformat(state["expires_at"]):
+            return "Approval incomplete or expired before dispatch"
+        error = authority_error(db, tx, state, actor)
+        if error:
+            return error
     if (
         actor in ("internal", "legacy")
         and os.environ.get("SENTINEL_ENV") != "production"

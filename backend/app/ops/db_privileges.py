@@ -6,6 +6,7 @@ from sqlalchemy import text
 
 IMMUTABLE = (
     "organizations",
+    "budget_plans",
     "teams",
     "transactions",
     "review_events",
@@ -27,8 +28,18 @@ MUTABLE = (
     "provider_bindings",
 )
 LIMITED = {
+    "approval_deliveries": (
+        "state",
+        "attempts",
+        "next_attempt_at",
+        "lease_token",
+        "lease_expires_at",
+        "last_error",
+        "delivered_at",
+    ),
     "policies": ("active",),
     "decisions": (
+        "approval_workflow",
         "razorpay_status",
         "razorpay_ref",
         "human_override",
@@ -187,6 +198,12 @@ def validate(db):
             "SELECT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=current_user)"
         )
     ).scalar_one()
+    if not db.execute(
+        text(
+            "SELECT has_column_privilege(current_user,'public.decisions','approval_workflow','UPDATE') AND has_column_privilege(current_user,'public.approval_deliveries','state','UPDATE')"
+        )
+    ).scalar_one():
+        raise RuntimeError("Runtime approval grants missing. Reapply database grants")
     if elevated or writable or erasable or immutable_updates or memberships:
         raise RuntimeError(
             "Runtime database role has excessive privileges; use the provisioned restricted role"
@@ -210,8 +227,10 @@ if __name__ == "__main__":
 def validate_tenant_reads(db):
     """Check that row security actually applies to the deployed runtime role."""
     protected = {
+        "approval_deliveries",
         "teams",
         "organizations",
+        "budget_plans",
         "policies",
         "merchant_identities",
         "transactions",

@@ -4,7 +4,7 @@ from app.core.env import load_env
 
 load_env()
 from contextlib import asynccontextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 import asyncio
 import json
@@ -55,6 +55,7 @@ from app.core.audit_logger import AuditLogger
 from app.core.intelligence import processing_time
 from app.core.validation import paise
 from app.core.orchestrator import SentinelOrchestrator, ConflictError
+from app.core.approvals import progress as approval_progress
 from app.core.schemas import (
     PolicyIn,
     TransactionIn,
@@ -78,6 +79,8 @@ def _process_single_evaluation(payload):
     scope = payload.pop("_submitted_by", None)
     work_lease = payload.pop("_job_lease", None)
     submitted_version = payload.pop("_submitted_version", 1)
+    if not scope and os.environ.get("SENTINEL_ENV") == "production":
+        raise ValueError("Missing submitting authority")
     if scope:
         principal = principal_for_subject(scope)
         if principal is None or principal.credential_version != submitted_version:
@@ -100,6 +103,7 @@ def _process_single_evaluation(payload):
                 request,
                 scenario,
                 actor_id=scope or "internal",
+                execute_payment=not scenario,
                 work_lease=work_lease,
                 actor_version=submitted_version,
             )
@@ -321,6 +325,9 @@ async def lifespan(app):
 
     required_feeds()
     scheduled_providers = scheduler_enabled()
+    from app.core import approval_events
+
+    approval_targets = approval_events.targets()
     configured_delivery = endpoint()
     if os.environ.get("SENTINEL_ENV") == "production" and configured_delivery is None:
         raise RuntimeError(
@@ -335,6 +342,10 @@ async def lifespan(app):
     app.state.operations_task = monitor
     app.state.operations_last_tick = time.monotonic()
     background = [task, monitor]
+    for destination, config in approval_targets.items():
+        background.append(
+            asyncio.create_task(approval_events.worker(stop, destination, config))
+        )
     app.state.providers_task = None
     if scheduled_providers:
         worker = asyncio.create_task(provider_refresh_loop(stop))
@@ -682,6 +693,11 @@ def _serialize_transaction(tx: TransactionRecord) -> dict:
         "reasons": decision.reasons if decision else [],
         "decided_by": decision.decided_by if decision else None,
         "human_override": decision.human_override if decision else None,
+        "approval": approval_progress(
+            decision.approval_workflow, datetime.now(timezone.utc)
+        )
+        if decision and not decision.human_override
+        else None,
         "razorpay_status": decision.razorpay_status if decision else None,
         "confidence": decision.confidence if decision else None,
         "model_version": decision.model_version if decision else None,
@@ -895,6 +911,37 @@ def evaluate_transaction(
     )
 
 
+@secured.get("/holds/{request_id}/history")
+def approval_history(
+    request_id: str,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin", "owner", "reviewer")
+    tx = (
+        scoped(
+            db.query(TransactionRecord).options(joinedload(TransactionRecord.decision)),
+            principal,
+            db,
+        )
+        .filter(TransactionRecord.request_id == request_id)
+        .first()
+    )
+    if not tx or not tx.decision or not tx.decision.approval_workflow:
+        raise HTTPException(404, "No approval workflow")
+    record = tx.decision
+    return {
+        "request_id": request_id,
+        "workflow": record.approval_workflow,
+        "resolution": record.human_override,
+        "resolved_by": record.resolved_by,
+        "resolution_reason": record.resolution_reason,
+        "resolved_at": record.resolved_at.replace(tzinfo=timezone.utc)
+        if record.resolved_at
+        else None,
+    }
+
+
 @secured.post("/holds/{request_id}/resolve")
 def resolve_hold(
     request_id: str,
@@ -974,7 +1021,14 @@ def simulate(
             {
                 "request": r.__dict__,
                 "decision": SentinelOrchestrator(db)
-                .evaluate_transaction(policy, r, tag)
+                .evaluate_transaction(
+                    policy,
+                    r,
+                    tag,
+                    actor_id=principal.subject,
+                    actor_version=principal.credential_version,
+                    execute_payment=False,
+                )
                 .__dict__,
             }
             for r in requests
@@ -1360,8 +1414,10 @@ def record_provider_event(raw, signature, event_id):
 
 
 from app.api.organizations import router as organization_router
+from app.api.budgets import router as budget_router
 
 app.include_router(organization_router)
+app.include_router(budget_router)
 app.include_router(secured)
 from app.api.risk import router as risk_router
 
@@ -1375,6 +1431,9 @@ app.include_router(merchant_router)
 from app.api.operations import router as operations_router
 
 app.include_router(operations_router)
+from app.api.approval_events import router as approval_events_router
+
+app.include_router(approval_events_router)
 from app.api.providers import router as providers_router
 
 app.include_router(providers_router)

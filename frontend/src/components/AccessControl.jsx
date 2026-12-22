@@ -23,7 +23,7 @@ export default function AccessControl({ currentSubject }) {
   const input=(name)=>({value:form[name],onChange:e=>setForm({...form,[name]:e.target.value})});
   return <section className="flex flex-col gap-5">
     <h2 className="font-semibold text-text">Shared access control</h2>
-    <p className="text-sm text-textmuted">Keys are hashed in the shared database. Rotation invalidates old keys and browser sessions; scope changes also invalidate old queued commands and pending dispatch authority. Keys are returned only when created or rotated. Change your current administrator credential through another administrator or privileged recovery.</p>
+    <p className="text-sm text-textmuted">Keys are hashed in the shared database. Rotation invalidates old keys and browser sessions; scope changes also invalidate old queued commands and pending dispatch authority. Saving a scope change issues a new key and signs out existing sessions. Store the replacement key immediately. Change your current administrator credential through another administrator or privileged recovery.</p>
     <OrganizationDirectory onAssign={member} disabled={busy}/>
     {team && <p className="text-text">New member · {team} <button type="button" disabled={busy} className="text-accent ml-3" onClick={()=>member()}>Cancel membership</button></p>}
     {error&&<p role="alert" className="text-block">{error}</p>}

@@ -23,6 +23,7 @@ from app.core.behavioral_baseline import BehavioralBaseline
 from app.core.risk_score import RiskScorer
 from app.core.validation import validate_request, validate_policy, paise, utc_timestamp
 from app.core.locking import agent_transaction
+from app.core.budgets import organization_for_policy, shared_check, rejection
 from app.core.intelligence import utc
 from app.core.settings import deployment_dispatch_paused, integer
 from app.core.merchant_identity import resolve as resolve_merchant, dispatch_binding
@@ -43,8 +44,8 @@ from app.core.intelligence import (
 from app.rag.case_retriever import CaseRetriever, PastCase
 
 
-class ConflictError(ValueError):
-    pass
+from app.core import approvals, approval_events
+from app.core.approvals import ConflictError
 
 
 def decision_from_record(record):
@@ -233,6 +234,10 @@ class SentinelOrchestrator:
                 .first()
             )
             if existing:
+                if (existing.scenario_tag or "") != (scenario_tag or ""):
+                    raise ConflictError(
+                        "Request ID belongs to a different execution context"
+                    )
                 actual = {
                     k: float(existing.amount) if k == "amount" else getattr(existing, k)
                     for k in TransactionRequest.__dataclass_fields__
@@ -258,7 +263,8 @@ class SentinelOrchestrator:
                     )
                 decision = decision_from_record(existing.decision)
             else:
-                if actor_id != "internal":
+                org = organization_for_policy(self.db, policy)
+                if actor_id != "internal" or org is not None:
                     # Use the processing clock AFTER the agent lock. Queue order and
                     # clock skew cannot hide an already reserved concurrent purchase.
                     now = (
@@ -344,11 +350,46 @@ class SentinelOrchestrator:
                         decision.reasons.extend(report["signals"])
                         decision.checked_rules.append("risk_intelligence")
                         decision.decided_by = "risk_intelligence"
+                plan = (
+                    approvals.locked_plan(self.db, org)
+                    if decision.verdict != "BLOCK"
+                    else None
+                )
+                if decision.verdict == "APPROVE" and org is not None:
+                    failure = shared_check(
+                        self.db,
+                        org,
+                        policy,
+                        request,
+                        actor_id,
+                        journal=execute_payment,
+                        plan=plan,
+                    )
+                    if failure:
+                        decision.verdict = (
+                            "HOLD"
+                            if failure in ("budget_unassigned", "budget_clock")
+                            else "BLOCK"
+                        )
+                        decision.reasons = [rejection(failure)]
+                        decision.checked_rules.append(failure)
+                        decision.decided_by = "shared_budget"
+                    else:
+                        decision.checked_rules.append("shared_budget")
                 decision.policy_id, decision.policy_version = (
                     policy.policy_id,
                     policy.version,
                 )
-                self.audit.log_decision(decision, policy)
+                workflow = approvals.start(
+                    self.db, plan, policy, request, decision, actor_id
+                )
+                logged = self.audit.log_decision(decision, policy)
+                if workflow:
+                    logged.approval_workflow = workflow
+                    if execute_payment:
+                        approval_events.enqueue(
+                            self.db, request.request_id, workflow, "approval.requested"
+                        )
                 if decision.verdict == "APPROVE" and execute_payment:
                     self.db.add(
                         PaymentRecord(
@@ -494,8 +535,6 @@ class SentinelOrchestrator:
         if not tx:
             raise LookupError("unknown request_id")
         with agent_transaction(self.db, tx.agent_id):
-            if reviewer_principal is not None:
-                assert_current_principal(reviewer_principal, self.db)
             record = (
                 self.db.query(DecisionRecord)
                 .filter_by(request_id=request_id)
@@ -504,6 +543,22 @@ class SentinelOrchestrator:
             )
             if record.verdict != "HOLD" or record.human_override is not None:
                 raise ConflictError("only an unresolved HOLD can be resolved")
+            if human_verdict == "APPROVE":
+                if tx.scenario_tag:
+                    raise ConflictError("Scenario holds cannot authorize payments")
+                error = approvals.authority_error(
+                    self.db, tx, record.approval_workflow, reviewer_id
+                )
+                if error:
+                    raise ConflictError(error)
+            if reviewer_principal is not None:
+                assert_current_principal(reviewer_principal, self.db)
+            approvals.check_identity(
+                record.approval_workflow,
+                reviewer_id,
+                reviewer_principal,
+                human_verdict == "APPROVE",
+            )
             if human_verdict == "APPROVE":
                 p = (
                     self.db.query(PolicyRecord)
@@ -524,11 +579,13 @@ class SentinelOrchestrator:
                         for k in TransactionRequest.__dataclass_fields__
                     }
                 )
+                org = organization_for_policy(self.db, policy)
                 # At review time current UTC clock controls budget/day/time in production.
                 import os
 
                 if (
-                    reviewer_id != "internal"
+                    org is not None
+                    or reviewer_id != "internal"
                     or os.environ.get("SENTINEL_ENV") == "production"
                 ):
                     now = processing_time(self.db)
@@ -556,6 +613,39 @@ class SentinelOrchestrator:
                 current_intelligence = assess(self.db, policy, request)
                 if current_intelligence["recommendation"] == "BLOCK":
                     raise ConflictError("Current threat intelligence rejects approval")
+                plan = approvals.locked_plan(self.db, org)
+                failure = shared_check(
+                    self.db, org, policy, request, reviewer_id, journal=True, plan=plan
+                )
+                if failure:
+                    raise ConflictError(rejection(failure))
+                if not approvals.approve(
+                    self.db,
+                    record,
+                    plan,
+                    policy,
+                    tx,
+                    request,
+                    reviewer_principal,
+                    reason,
+                ):
+                    approval_events.enqueue(
+                        self.db,
+                        request_id,
+                        record.approval_workflow,
+                        "approval.first_vote",
+                    )
+                    return {"status": "awaiting_second_approval"}
+                deadline = processing_time(self.db) + timedelta(
+                    seconds=integer(
+                        "SENTINEL_APPROVAL_TTL_SECONDS", 300, minimum=30, maximum=3600
+                    )
+                )
+                if record.approval_workflow:
+                    deadline = min(
+                        deadline,
+                        datetime.fromisoformat(record.approval_workflow["expires_at"]),
+                    )
                 self.db.add(
                     PaymentRecord(
                         request_id=request_id,
@@ -567,19 +657,20 @@ class SentinelOrchestrator:
                         authorizing_credential_version=reviewer_principal.credential_version
                         if reviewer_principal
                         else 1,
-                        dispatch_expires_at=processing_time(self.db)
-                        + timedelta(
-                            seconds=integer(
-                                "SENTINEL_APPROVAL_TTL_SECONDS",
-                                300,
-                                minimum=30,
-                                maximum=3600,
-                            )
-                        ),
+                        dispatch_expires_at=deadline,
                         budget_day=utc_timestamp(request.requested_at_iso)
                         .date()
                         .isoformat(),
                     )
+                )
+            if not tx.scenario_tag:
+                approval_events.enqueue(
+                    self.db,
+                    request_id,
+                    record.approval_workflow,
+                    "approval.approved"
+                    if human_verdict == "APPROVE"
+                    else "approval.blocked",
                 )
             record.human_override = human_verdict
             record.resolved_by, record.resolved_at = (

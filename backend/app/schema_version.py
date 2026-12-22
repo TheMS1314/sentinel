@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0009_teams"
+SCHEMA_REVISION = "0012_approval_events"
