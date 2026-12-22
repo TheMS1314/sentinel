@@ -285,3 +285,16 @@ def test_dispatch_window_capped_by_review_expiry(estate, monkeypatch):
     assert approvals.utc(
         db.get(PaymentRecord, rid).dispatch_expires_at
     ) == datetime.fromisoformat(state["expires_at"])
+
+
+def test_scenario_hold_cannot_create_payment_on_review(estate):
+    db, _, teams, policies = estate
+    publish(estate)
+    p = policies[0]
+    held = evaluator(db).evaluate_transaction(
+        p, request(p, amount=100), "well_behaved", execute_payment=False
+    )
+    assert held.verdict == "HOLD"
+    with pytest.raises(ConflictError, match="Scenario"):
+        vote(db, held.request_id, teams[0])
+    assert db.get(PaymentRecord, held.request_id) is None

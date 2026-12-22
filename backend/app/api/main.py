@@ -79,6 +79,8 @@ def _process_single_evaluation(payload):
     scope = payload.pop("_submitted_by", None)
     work_lease = payload.pop("_job_lease", None)
     submitted_version = payload.pop("_submitted_version", 1)
+    if not scope and os.environ.get("SENTINEL_ENV") == "production":
+        raise ValueError("Missing submitting authority")
     if scope:
         principal = principal_for_subject(scope)
         if principal is None or principal.credential_version != submitted_version:
@@ -101,6 +103,7 @@ def _process_single_evaluation(payload):
                 request,
                 scenario,
                 actor_id=scope or "internal",
+                execute_payment=not scenario,
                 work_lease=work_lease,
                 actor_version=submitted_version,
             )
@@ -1018,7 +1021,14 @@ def simulate(
             {
                 "request": r.__dict__,
                 "decision": SentinelOrchestrator(db)
-                .evaluate_transaction(policy, r, tag)
+                .evaluate_transaction(
+                    policy,
+                    r,
+                    tag,
+                    actor_id=principal.subject,
+                    actor_version=principal.credential_version,
+                    execute_payment=False,
+                )
                 .__dict__,
             }
             for r in requests

@@ -13,6 +13,7 @@ from fastapi import Request, HTTPException
 from app.models.db import SessionLocal, BrowserSession, ServiceCredential
 from app.core.intelligence import processing_time, utc
 
+RESERVED_SUBJECTS = frozenset({"internal", "legacy", "system", "privileged-operator"})
 DEV_DEFAULT_KEY = "dev-only-insecure-key-change-me"
 
 
@@ -61,7 +62,9 @@ def credentials():
             raise RuntimeError("Credential subjects and keys must be unique")
         for row in configured:
             if (
-                not row.get("subject")
+                not isinstance(row.get("subject"), str)
+                or not row["subject"].strip()
+                or row["subject"] in RESERVED_SUBJECTS
                 or not isinstance(row.get("key"), str)
                 or len(row.get("key", "")) < 32
                 or not row["key"].isascii()
@@ -94,7 +97,12 @@ def database_authority():
 
 
 def principal_from_row(row, *, now):
-    if not row or not row.active or (row.expires_at and utc(row.expires_at) <= now):
+    if (
+        not row
+        or row.subject in RESERVED_SUBJECTS
+        or not row.active
+        or (row.expires_at and utc(row.expires_at) <= now)
+    ):
         return None
     return Principal(
         row.subject, row.role, row.owner_id, tuple(row.agent_ids), row.version

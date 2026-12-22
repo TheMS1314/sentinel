@@ -129,7 +129,7 @@ class Client:
         for attempt in range(self._retries + 1):
             try:
                 response = self._http.post("transactions/evaluate", json=payload)
-            except httpx.TransportError:
+            except (httpx.TransportError, httpx.DecodingError):
                 response = None
             status = response.status_code if response is not None else None
             if status == 200:

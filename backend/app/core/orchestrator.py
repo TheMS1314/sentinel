@@ -234,6 +234,10 @@ class SentinelOrchestrator:
                 .first()
             )
             if existing:
+                if (existing.scenario_tag or "") != (scenario_tag or ""):
+                    raise ConflictError(
+                        "Request ID belongs to a different execution context"
+                    )
                 actual = {
                     k: float(existing.amount) if k == "amount" else getattr(existing, k)
                     for k in TransactionRequest.__dataclass_fields__
@@ -540,6 +544,8 @@ class SentinelOrchestrator:
             if record.verdict != "HOLD" or record.human_override is not None:
                 raise ConflictError("only an unresolved HOLD can be resolved")
             if human_verdict == "APPROVE":
+                if tx.scenario_tag:
+                    raise ConflictError("Scenario holds cannot authorize payments")
                 error = approvals.authority_error(
                     self.db, tx, record.approval_workflow, reviewer_id
                 )
@@ -657,14 +663,15 @@ class SentinelOrchestrator:
                         .isoformat(),
                     )
                 )
-            approval_events.enqueue(
-                self.db,
-                request_id,
-                record.approval_workflow,
-                "approval.approved"
-                if human_verdict == "APPROVE"
-                else "approval.blocked",
-            )
+            if not tx.scenario_tag:
+                approval_events.enqueue(
+                    self.db,
+                    request_id,
+                    record.approval_workflow,
+                    "approval.approved"
+                    if human_verdict == "APPROVE"
+                    else "approval.blocked",
+                )
             record.human_override = human_verdict
             record.resolved_by, record.resolved_at = (
                 reviewer_id,
