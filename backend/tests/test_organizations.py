@@ -79,7 +79,7 @@ def test_team_scoping_and_legacy_workload(registry):
     a, b = team(c, h, "Alpha"), team(c, h, "Beta")
     owner = issue(c, h, "a-owner", "owner", a)
     reviewer = issue(c, h, "b-review", "reviewer", b)
-    legacy = issue(c, h, "legacy", "agent", "", ["org-test-a"])
+    legacy = issue(c, h, "legacy-workload", "agent", "", ["org-test-a"])
     for scope, suffix in [(a, "a"), (b, "b")]:
         create(
             c,

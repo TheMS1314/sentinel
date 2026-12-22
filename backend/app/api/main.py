@@ -79,6 +79,8 @@ def _process_single_evaluation(payload):
     scope = payload.pop("_submitted_by", None)
     work_lease = payload.pop("_job_lease", None)
     submitted_version = payload.pop("_submitted_version", 1)
+    if not scope and os.environ.get("SENTINEL_ENV") == "production":
+        raise ValueError("Missing submitting authority")
     if scope:
         principal = principal_for_subject(scope)
         if principal is None or principal.credential_version != submitted_version:
@@ -101,6 +103,7 @@ def _process_single_evaluation(payload):
                 request,
                 scenario,
                 actor_id=scope or "internal",
+                execute_payment=not scenario,
                 work_lease=work_lease,
                 actor_version=submitted_version,
             )
@@ -322,6 +325,9 @@ async def lifespan(app):
 
     required_feeds()
     scheduled_providers = scheduler_enabled()
+    from app.core import approval_events
+
+    approval_targets = approval_events.targets()
     configured_delivery = endpoint()
     if os.environ.get("SENTINEL_ENV") == "production" and configured_delivery is None:
         raise RuntimeError(
@@ -336,6 +342,10 @@ async def lifespan(app):
     app.state.operations_task = monitor
     app.state.operations_last_tick = time.monotonic()
     background = [task, monitor]
+    for destination, config in approval_targets.items():
+        background.append(
+            asyncio.create_task(approval_events.worker(stop, destination, config))
+        )
     app.state.providers_task = None
     if scheduled_providers:
         worker = asyncio.create_task(provider_refresh_loop(stop))
@@ -1011,7 +1021,14 @@ def simulate(
             {
                 "request": r.__dict__,
                 "decision": SentinelOrchestrator(db)
-                .evaluate_transaction(policy, r, tag)
+                .evaluate_transaction(
+                    policy,
+                    r,
+                    tag,
+                    actor_id=principal.subject,
+                    actor_version=principal.credential_version,
+                    execute_payment=False,
+                )
                 .__dict__,
             }
             for r in requests
@@ -1414,6 +1431,9 @@ app.include_router(merchant_router)
 from app.api.operations import router as operations_router
 
 app.include_router(operations_router)
+from app.api.approval_events import router as approval_events_router
+
+app.include_router(approval_events_router)
 from app.api.providers import router as providers_router
 
 app.include_router(providers_router)

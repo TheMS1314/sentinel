@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0011_approval_workflow"
+SCHEMA_REVISION = "0012_approval_events"
