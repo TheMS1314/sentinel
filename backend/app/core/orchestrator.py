@@ -44,7 +44,7 @@ from app.core.intelligence import (
 from app.rag.case_retriever import CaseRetriever, PastCase
 
 
-from app.core import approvals
+from app.core import approvals, approval_events
 from app.core.approvals import ConflictError
 
 
@@ -382,6 +382,10 @@ class SentinelOrchestrator:
                 logged = self.audit.log_decision(decision, policy)
                 if workflow:
                     logged.approval_workflow = workflow
+                    if execute_payment:
+                        approval_events.enqueue(
+                            self.db, request.request_id, workflow, "approval.requested"
+                        )
                 if decision.verdict == "APPROVE" and execute_payment:
                     self.db.add(
                         PaymentRecord(
@@ -619,6 +623,12 @@ class SentinelOrchestrator:
                     reviewer_principal,
                     reason,
                 ):
+                    approval_events.enqueue(
+                        self.db,
+                        request_id,
+                        record.approval_workflow,
+                        "approval.first_vote",
+                    )
                     return {"status": "awaiting_second_approval"}
                 deadline = processing_time(self.db) + timedelta(
                     seconds=integer(
@@ -647,6 +657,14 @@ class SentinelOrchestrator:
                         .isoformat(),
                     )
                 )
+            approval_events.enqueue(
+                self.db,
+                request_id,
+                record.approval_workflow,
+                "approval.approved"
+                if human_verdict == "APPROVE"
+                else "approval.blocked",
+            )
             record.human_override = human_verdict
             record.resolved_by, record.resolved_at = (
                 reviewer_id,

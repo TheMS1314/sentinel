@@ -322,6 +322,9 @@ async def lifespan(app):
 
     required_feeds()
     scheduled_providers = scheduler_enabled()
+    from app.core import approval_events
+
+    approval_targets = approval_events.targets()
     configured_delivery = endpoint()
     if os.environ.get("SENTINEL_ENV") == "production" and configured_delivery is None:
         raise RuntimeError(
@@ -336,6 +339,10 @@ async def lifespan(app):
     app.state.operations_task = monitor
     app.state.operations_last_tick = time.monotonic()
     background = [task, monitor]
+    for destination, config in approval_targets.items():
+        background.append(
+            asyncio.create_task(approval_events.worker(stop, destination, config))
+        )
     app.state.providers_task = None
     if scheduled_providers:
         worker = asyncio.create_task(provider_refresh_loop(stop))
@@ -1414,6 +1421,9 @@ app.include_router(merchant_router)
 from app.api.operations import router as operations_router
 
 app.include_router(operations_router)
+from app.api.approval_events import router as approval_events_router
+
+app.include_router(approval_events_router)
 from app.api.providers import router as providers_router
 
 app.include_router(providers_router)

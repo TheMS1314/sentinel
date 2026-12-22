@@ -32,6 +32,8 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
         for statement in (
             "CREATE TABLE public.forbidden_runtime_table(id INT)",
             "DELETE FROM public.transactions WHERE false",
+            "UPDATE public.approval_deliveries SET payload='{}' WHERE false",
+            "DELETE FROM public.approval_deliveries WHERE false",
             "TRUNCATE public.risk_control_events",
             "UPDATE public.decisions SET verdict='APPROVE' WHERE false",
             "UPDATE public.payments SET amount_paise=1 WHERE false",
@@ -42,6 +44,9 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
         with runtime.begin() as c:
             c.exec_driver_sql(
                 "UPDATE public.decisions SET razorpay_status='not_sent' WHERE false"
+            )
+            c.exec_driver_sql(
+                "UPDATE public.decisions SET approval_workflow=NULL WHERE false"
             )
             c.exec_driver_sql("DELETE FROM public.evaluation_jobs WHERE false")
             c.exec_driver_sql("SELECT * FROM public.service_credentials LIMIT 1")

@@ -323,25 +323,27 @@ def endpoint():
     return raw, secret
 
 
-def claim_delivery(db):
+def claim_delivery(db, model=AlertDelivery, *, destination=None):
     with agent_transaction(db, MONITOR_LOCK):
         now = processing_time(db)
+        query = db.query(model)
+        if destination is not None:
+            query = query.filter_by(destination=destination)
         for _ in range(16):
             row = (
-                db.query(AlertDelivery)
-                .filter(
+                query.filter(
                     or_(
                         and_(
-                            AlertDelivery.state == "pending",
-                            AlertDelivery.next_attempt_at <= now,
+                            model.state == "pending",
+                            model.next_attempt_at <= now,
                         ),
                         and_(
-                            AlertDelivery.state == "processing",
-                            AlertDelivery.lease_expires_at < now,
+                            model.state == "processing",
+                            model.lease_expires_at < now,
                         ),
                     )
                 )
-                .order_by(AlertDelivery.next_attempt_at)
+                .order_by(model.next_attempt_at)
                 .with_for_update(skip_locked=True)
                 .first()
             )
@@ -372,7 +374,15 @@ def deliver_one(db):
     raw = json.dumps(
         dict(payload, event_id=event_id), sort_keys=True, separators=(",", ":")
     ).encode()
-    url, secret = configured
+    error = send_signed(
+        *configured, event_id, raw, os.environ.get("SENTINEL_ALERT_CA_BUNDLE")
+    )
+    finish_delivery(db, AlertDelivery, event_id, token, attempt, error)
+    db.commit()
+    return True
+
+
+def send_signed(url, secret, event_id, raw, ca_bundle):
     signature = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
     error = None
     try:
@@ -389,19 +399,23 @@ def deliver_one(db):
                 timeout=(3, 5),
                 allow_redirects=False,
                 stream=True,
-                verify=os.environ.get("SENTINEL_ALERT_CA_BUNDLE") or True,
+                verify=ca_bundle or True,
             ) as response:
                 if not 200 <= response.status_code < 300:
                     error = "http_status_" + str(response.status_code)
     except requests.RequestException as exc:
         error = type(exc).__name__
+    return error
+
+
+def finish_delivery(db, model, event_id, token, attempt, error):
     now = processing_time(db)
-    db.execute(
-        update(AlertDelivery)
+    result = db.execute(
+        update(model)
         .where(
-            AlertDelivery.event_id == event_id,
-            AlertDelivery.lease_token == token,
-            AlertDelivery.state == "processing",
+            model.event_id == event_id,
+            model.lease_token == token,
+            model.state == "processing",
         )
         .values(
             state="pending"
@@ -416,5 +430,4 @@ def deliver_one(db):
             lease_expires_at=None,
         )
     )
-    db.commit()
-    return True
+    return result.rowcount == 1
