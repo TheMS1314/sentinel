@@ -1,0 +1,25 @@
+{
+  "policy_id": "data-policy",
+  "agent_id": "research01",
+  "owner_human_id": "finance01",
+  "max_amount_per_txn": 300,
+  "max_daily_total": 700,
+  "allowed_categories": [
+    "data"
+  ],
+  "blocked_merchants": [],
+  "allowed_merchants": [
+    "Vendor A"
+  ],
+  "time_window": {
+    "start_hour": 0,
+    "end_hour": 23
+  },
+  "velocity": {
+    "max_count": 3,
+    "window_minutes": 1440
+  },
+  "active": true,
+  "version": 2,
+  "authorized_goal": "buy data credits"
+}

@@ -2,6 +2,8 @@
 
 Sentinel evaluates proposed agent purchases against an owner-configured policy, records its decision, and produces **APPROVE**, **HOLD**, or **BLOCK**. It is a test-payment research/demo application, not a production banking service.
 
+[Shadow Mode and historical replay](docs/SHADOW.md) compares policy snapshots against CSV files or a mirrored stream in an isolated advisory worker.
+
 ## Decision flow
 
 ```mermaid
@@ -157,9 +159,19 @@ More detail: [architecture](docs/ARCHITECTURE.md), [production engineering and o
 
 ## Gap closure and release status
 
-[The remaining gap register](docs/GAP_REGISTER.md) separates implemented software from external proof. The dashboard now includes Access, Merchants, Operations and Providers, in addition to policy/review/risk controls. Use [incident operations](docs/OPERATIONS.md), [deployment configuration](docs/DEPLOYMENT.md), [commercial adapter contracts](docs/PROVIDER_CONNECTIONS.md), [opt-in integration verification](docs/INTEGRATION_VERIFICATION.md) and [independent feedback evaluation](docs/FEEDBACK_EVALUATION.md) for the current implementation. Main remains unmerged; no live-money or production launch claim is made.
+[The remaining gap register](docs/GAP_REGISTER.md) separates implemented software from external proof. The dashboard now includes Access, Merchants, Operations and Providers, in addition to policy/review/risk controls. Use [incident operations](docs/OPERATIONS.md), [deployment configuration](docs/DEPLOYMENT.md), [commercial adapter contracts](docs/PROVIDER_CONNECTIONS.md), [opt-in integration verification](docs/INTEGRATION_VERIFICATION.md) and [independent feedback evaluation](docs/FEEDBACK_EVALUATION.md) for the current implementation. Payments remain test-only. A passing CI run does not establish live settlement or production readiness.
 
 
 Provider refresh can now be explicitly scheduled with durable leases, crash recovery and response fencing. Mapping review is bound to merchant identity versions; an identity edit cannot silently reattest its old provider mapping. Scheduling is disabled by default and requires both deployment and per-binding opt-in. Evaluation/contract reports are saved atomically with private permissions from creation. See [provider controls](docs/PROVIDER_CONNECTIONS.md).
 
 The Kubernetes bundle now references a platform-managed GatewayClass and emits Gateway API v1 routing resources, with HTTP-to-HTTPS redirect, same-namespace route attachment and explicit TLS Secret references. Install a maintained compatible controller before rollout; the former community ingress-nginx dependency is removed. [Deployment and cutover instructions](docs/DEPLOYMENT.md).
+
+
+## Integrated rollout
+
+Read [Shadow Mode](docs/SHADOW.md), [team isolation](docs/ORGANIZATIONS.md), [shared budgets](docs/BUDGETS.md), [the Python SDK](sdk/python/README.md), [independent review](docs/APPROVALS.md) and [notification delivery](docs/APPROVAL_EVENTS.md) together. The current database revision is `0012_approval_events`. Drain old API and worker processes, back up the database, run the complete migration chain and reapply runtime grants before admitting traffic. Never run mixed writer versions.
+
+- Before rollout, check both bootstrap configuration and the registry for reserved identities `internal`, `legacy`, `system` and `privileged-operator`. Replace any such credentials under new subjects and maintain a separate active permanent administrator. Reserved subjects cannot sign in.
+- Scope changes issue a replacement key, invalidate prior sessions and retain the original expiry. Save the new credential when issued. A revoked credential requires explicit rotation before a scope change.
+- Development simulation endpoints record scenario history but do not reserve or dispatch payments. Scenario holds cannot become payable. Development scenarios can affect recorded attempt history. Use the isolated replay worker for comparisons without operational writes.
+- Select team approval thresholds explicitly and keep destination URLs disabled until the receiving system is trusted for all teams. Shared budget and approval history are outside historical shadow replay.

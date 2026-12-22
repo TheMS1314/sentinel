@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from app.core.auth import digest
+from app.core.auth import digest, RESERVED_SUBJECTS
 from app.core.credential_admin import AUTH_LOCK, metadata
 from app.core.intelligence import control_event, processing_time
 from app.core.locking import agent_transaction
@@ -16,7 +16,8 @@ from app.models.db import ServiceCredential, SessionLocal
 
 def recover(db, subject, reason, output):
     if (
-        not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", subject)
+        subject in RESERVED_SUBJECTS
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", subject)
         or not 1 <= len(reason.strip()) <= 2000
     ):
         raise ValueError("Provide a valid subject and incident reason")

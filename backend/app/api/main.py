@@ -4,7 +4,7 @@ from app.core.env import load_env
 
 load_env()
 from contextlib import asynccontextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 import asyncio
 import json
@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from app.api.shadow import ReplayInput, compare
 from app.core.http_limits import RequestLimitsMiddleware
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload, selectinload
@@ -38,6 +39,9 @@ from app.core.auth import (
     Principal,
     require_api_key,
     require_agent,
+    agent_policies,
+    reader_session,
+    require_known_team,
     authenticate,
     principal_for_subject,
     validate_authority,
@@ -51,6 +55,7 @@ from app.core.audit_logger import AuditLogger
 from app.core.intelligence import processing_time
 from app.core.validation import paise
 from app.core.orchestrator import SentinelOrchestrator, ConflictError
+from app.core.approvals import progress as approval_progress
 from app.core.schemas import (
     PolicyIn,
     TransactionIn,
@@ -74,6 +79,8 @@ def _process_single_evaluation(payload):
     scope = payload.pop("_submitted_by", None)
     work_lease = payload.pop("_job_lease", None)
     submitted_version = payload.pop("_submitted_version", 1)
+    if not scope and os.environ.get("SENTINEL_ENV") == "production":
+        raise ValueError("Missing submitting authority")
     if scope:
         principal = principal_for_subject(scope)
         if principal is None or principal.credential_version != submitted_version:
@@ -96,6 +103,7 @@ def _process_single_evaluation(payload):
                 request,
                 scenario,
                 actor_id=scope or "internal",
+                execute_payment=not scenario,
                 work_lease=work_lease,
                 actor_version=submitted_version,
             )
@@ -288,9 +296,10 @@ async def lifespan(app):
                 os.environ.get("SENTINEL_ENV") == "production"
                 or os.environ.get("SENTINEL_REQUIRE_RESTRICTED_DB") == "1"
             ):
-                from app.ops.db_privileges import validate
+                from app.ops.db_privileges import validate, validate_tenant_reads
 
                 validate(db)
+                validate_tenant_reads(db)
             version = db.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
@@ -316,6 +325,9 @@ async def lifespan(app):
 
     required_feeds()
     scheduled_providers = scheduler_enabled()
+    from app.core import approval_events
+
+    approval_targets = approval_events.targets()
     configured_delivery = endpoint()
     if os.environ.get("SENTINEL_ENV") == "production" and configured_delivery is None:
         raise RuntimeError(
@@ -330,6 +342,10 @@ async def lifespan(app):
     app.state.operations_task = monitor
     app.state.operations_last_tick = time.monotonic()
     background = [task, monitor]
+    for destination, config in approval_targets.items():
+        background.append(
+            asyncio.create_task(approval_events.worker(stop, destination, config))
+        )
     app.state.providers_task = None
     if scheduled_providers:
         worker = asyncio.create_task(provider_refresh_loop(stop))
@@ -527,7 +543,9 @@ def scoped(query, principal, db):
     if principal.role == "admin":
         return query
     if principal.role == "agent":
-        return query.filter(TransactionRecord.agent_id.in_(principal.agent_ids))
+        return query.filter(
+            TransactionRecord.agent_id.in_(agent_policies(principal, db))
+        )
     return query.filter(
         TransactionRecord.agent_id.in_(
             db.query(PolicyRecord.agent_id).filter_by(owner_human_id=principal.owner_id)
@@ -546,6 +564,7 @@ def create_policy(
         raise HTTPException(403, "Cannot assign another owner")
     with agent_transaction(db, body.agent_id):
         assert_current_principal(principal, db)
+        require_known_team(db, body.owner_human_id)
         existing = db.query(PolicyRecord).filter_by(agent_id=body.agent_id).all()
         if any(r.owner_human_id != body.owner_human_id for r in existing):
             raise HTTPException(403, "Agent ownership cannot be reassigned")
@@ -585,7 +604,7 @@ def create_policy(
 @secured.get("/policies/{agent_id}")
 def get_latest_policy(
     agent_id: str,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     require_agent(principal, agent_id, db)
@@ -597,10 +616,31 @@ def get_latest_policy(
     }
 
 
+@secured.post("/shadow/replay")
+def shadow_replay(
+    body: ReplayInput,
+    response: Response,
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin", "owner")
+    require_agent(principal, body.agent_id, db)
+    policy = load_policy(body.agent_id, db)
+    if policy.agent_id != body.agent_id or (
+        principal.role == "owner" and policy.owner_human_id != principal.owner_id
+    ):
+        raise HTTPException(403, "Policy outside credential scope")
+    db.rollback()  # Release the read connection while the child runs.
+    report = compare(body, policy)
+    assert_current_principal(principal, db)
+    response.headers["Cache-Control"] = "no-store"
+    return report
+
+
 @secured.get("/policies/{agent_id}/budget")
 def get_policy_budget(
     agent_id: str,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     require_agent(principal, agent_id, db)
@@ -622,11 +662,12 @@ def get_policy_budget(
 
 @secured.get("/policies")
 def list_policies(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     q = db.query(PolicyRecord).filter_by(active=True)
     if principal.role == "agent":
-        q = q.filter(PolicyRecord.agent_id.in_(principal.agent_ids))
+        q = q.filter(PolicyRecord.agent_id.in_(agent_policies(principal, db)))
     elif principal.role != "admin":
         q = q.filter_by(owner_human_id=principal.owner_id)
     return [
@@ -652,6 +693,11 @@ def _serialize_transaction(tx: TransactionRecord) -> dict:
         "reasons": decision.reasons if decision else [],
         "decided_by": decision.decided_by if decision else None,
         "human_override": decision.human_override if decision else None,
+        "approval": approval_progress(
+            decision.approval_workflow, datetime.now(timezone.utc)
+        )
+        if decision and not decision.human_override
+        else None,
         "razorpay_status": decision.razorpay_status if decision else None,
         "confidence": decision.confidence if decision else None,
         "model_version": decision.model_version if decision else None,
@@ -686,7 +732,7 @@ def list_transactions(
     verdict: Optional[str] = None,
     search: Optional[str] = Query(default=None, max_length=200),
     scenario_tag: Optional[str] = None,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     """Two modes, chosen by which params are passed:
@@ -769,7 +815,8 @@ def list_transactions(
 
 @secured.get("/transactions/scenarios")
 def list_scenario_tags(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     """Distinct scenario tags actually present, for building filter UI --
     without shipping every transaction row to the client just to
@@ -794,7 +841,7 @@ def list_scenario_tags(
 @secured.get("/transactions/summary")
 def transactions_summary(
     agent_id: Optional[str] = None,
-    db: Session = Depends(get_session),
+    db: Session = Depends(reader_session),
     principal: Principal = Depends(require_api_key),
 ):
     from sqlalchemy import func
@@ -862,6 +909,37 @@ def evaluate_transaction(
         )
         .__dict__
     )
+
+
+@secured.get("/holds/{request_id}/history")
+def approval_history(
+    request_id: str,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin", "owner", "reviewer")
+    tx = (
+        scoped(
+            db.query(TransactionRecord).options(joinedload(TransactionRecord.decision)),
+            principal,
+            db,
+        )
+        .filter(TransactionRecord.request_id == request_id)
+        .first()
+    )
+    if not tx or not tx.decision or not tx.decision.approval_workflow:
+        raise HTTPException(404, "No approval workflow")
+    record = tx.decision
+    return {
+        "request_id": request_id,
+        "workflow": record.approval_workflow,
+        "resolution": record.human_override,
+        "resolved_by": record.resolved_by,
+        "resolution_reason": record.resolution_reason,
+        "resolved_at": record.resolved_at.replace(tzinfo=timezone.utc)
+        if record.resolved_at
+        else None,
+    }
 
 
 @secured.post("/holds/{request_id}/resolve")
@@ -943,7 +1021,14 @@ def simulate(
             {
                 "request": r.__dict__,
                 "decision": SentinelOrchestrator(db)
-                .evaluate_transaction(policy, r, tag)
+                .evaluate_transaction(
+                    policy,
+                    r,
+                    tag,
+                    actor_id=principal.subject,
+                    actor_version=principal.credential_version,
+                    execute_payment=False,
+                )
                 .__dict__,
             }
             for r in requests
@@ -1328,6 +1413,11 @@ def record_provider_event(raw, signature, event_id):
         return {"status": "recorded"}
 
 
+from app.api.organizations import router as organization_router
+from app.api.budgets import router as budget_router
+
+app.include_router(organization_router)
+app.include_router(budget_router)
 app.include_router(secured)
 from app.api.risk import router as risk_router
 
@@ -1341,6 +1431,9 @@ app.include_router(merchant_router)
 from app.api.operations import router as operations_router
 
 app.include_router(operations_router)
+from app.api.approval_events import router as approval_events_router
+
+app.include_router(approval_events_router)
 from app.api.providers import router as providers_router
 
 app.include_router(providers_router)
@@ -1351,7 +1444,8 @@ app.include_router(providers_router)
     dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
 )
 def feedback_cases(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "reviewer")
     q = (
