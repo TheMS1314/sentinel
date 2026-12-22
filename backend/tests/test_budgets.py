@@ -2,6 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import sleep
+
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from unittest.mock import Mock
 
 import pytest
@@ -152,7 +156,9 @@ def test_rollover_and_policy_revision(estate, state, carry, current):
             policy_json={},
         )
     )
-    db.commit()
+    # Keep synthetic processing rows invisible to later payment-recovery tests.
+    # The estate fixture rolls back these temporary changes on teardown.
+    db.flush()
     assert totals(db, org, "2026-12", config["teams"])["organization"] == 5000 * current
     assert totals(db, org, "2027-01", config["teams"])["organization"] == 5000 * carry
 
@@ -213,12 +219,18 @@ def test_burst_cannot_overdraw_or_cross_organizations(estate):
 
     def evaluate(i):
         p = policies[i % len(policies)]
-        with SessionLocal() as session:
-            return (
-                evaluator(session)
-                .evaluate_transaction(p, request(p, amount=500))
-                .verdict
-            )
+        purchase = request(p, amount=500)
+        # The API maps DB contention to 503 with Retry-After: 1. Exercise the
+        # same purchase ID on redelivery, only after confirmed lock rollback.
+        for attempt in range(3):
+            with SessionLocal() as session:
+                try:
+                    return evaluator(session).evaluate_transaction(p, purchase).verdict
+                except OperationalError as exc:
+                    if getattr(exc.orig, "pgcode", None) != "55P03" or attempt == 2:
+                        raise
+                    assert not session.in_transaction()
+            sleep(1)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(evaluate, range(100)))
@@ -264,3 +276,33 @@ def test_clock_rollover_while_waiting_for_shared_lock(estate, monkeypatch):
         worker.resolve_hold(held.request_id, "APPROVE")
     assert db.get(PaymentRecord, held.request_id) is None
     worker.dispatch_payment.assert_not_called()
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql", reason="PostgreSQL advisory locks"
+)
+def test_lock_timeout_rolls_back_before_same_id_redelivery(estate):
+    from app.core.locking import agent_transaction
+
+    db, org, teams, policies = estate
+    config = plan(estate, organization=50000)
+    p = policies[0]
+    order = request(p, amount=500)
+    with SessionLocal() as contender:
+        worker = evaluator(contender)
+        with agent_transaction(db, p.agent_id):
+            contender.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            with pytest.raises(OperationalError) as failure:
+                worker.evaluate_transaction(p, order)
+            assert failure.value.orig.pgcode == "55P03"
+            assert not contender.in_transaction()
+            worker.dispatch_payment.assert_not_called()
+            assert db.get(PaymentRecord, order.request_id) is None
+            assert (
+                not db.query(DecisionRecord)
+                .filter_by(request_id=order.request_id)
+                .count()
+            )
+        assert worker.evaluate_transaction(p, order).verdict == "APPROVE"
+        assert worker.evaluate_transaction(p, order).verdict == "APPROVE"
+    assert totals(db, org, month_now(db), config["teams"])["organization"] == 50000
