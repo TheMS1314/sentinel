@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-agent-payments"
+version = "0.1.0"
+description = "Agent transaction evaluation client for SENTINEL"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28,<1", "pydantic>=2.10,<3"]
+
+[tool.setuptools]
+packages = ["sentinel_sdk"]
+
+[tool.setuptools.package-data]
+sentinel_sdk = ["py.typed"]

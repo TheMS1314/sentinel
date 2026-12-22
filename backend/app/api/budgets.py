@@ -21,11 +21,29 @@ router = APIRouter(
 Paise = Annotated[int, Field(ge=0, le=1_000_000_000_000)]
 
 
+class ApprovalRules(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    review_from: Paise
+    dual_from: Paise
+    escalate_minutes: int = Field(ge=1, le=10079)
+    expire_minutes: int = Field(ge=2, le=10080)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if (
+            self.review_from > self.dual_from
+            or self.escalate_minutes >= self.expire_minutes
+        ):
+            raise ValueError("Invalid approval thresholds or deadlines")
+        return self
+
+
 class Allocation(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     department: ID
     limit: Paise
     per_agent: Paise
+    approvals: ApprovalRules | None = None
 
 
 class Publication(BaseModel):
@@ -103,7 +121,14 @@ def publish(
             for k, v in old.limits["teams"].items()
         ):
             raise HTTPException(409, "Published department assignments are immutable")
-        limits = body.model_dump(exclude={"expected_version"})
+        if old and any(
+            v.get("approvals") and "approvals" not in body.teams[k].model_fields_set
+            for k, v in old.limits["teams"].items()
+        ):
+            raise HTTPException(
+                409, "Explicitly preserve approval rules or disable with null"
+            )
+        limits = body.model_dump(exclude={"expected_version"}, exclude_none=True)
         version = body.expected_version + 1
         db.add(
             BudgetPlan(

@@ -120,6 +120,7 @@ export default function LiveFeed({
   transactions,
   pendingHolds = [],
   canReview = false,
+  reviewerRole,
   onResolveHold,
   scenarioTags = [],
   scenarioFilter,
@@ -295,14 +296,20 @@ export default function LiveFeed({
 
                 {isOpen && <TransactionDetails tx={tx} />}
 
+                {tx.approval && <div className="mt-2 text-xs text-textmuted">
+                  {tx.approval.approved}/{tx.approval.required} approvals · {tx.approval.expired
+                    ? "Expired · submit a new request"
+                    : (tx.approval.escalated ? "Escalated to " : "Waiting for ") + tx.approval.next_role +
+                      " · Expires " + new Date(tx.approval.expires_at).toLocaleString()}
+                </div>}
                 {canReview && tx.verdict === "HOLD" && !tx.human_override && (
                   <div className="mt-3 flex gap-2">
                     <button
-                      disabled={pendingHolds.includes(tx.request_id)}
+                      disabled={Boolean(tx.scenario_tag) || pendingHolds.includes(tx.request_id) || Boolean(tx.approval && (tx.approval.expired || tx.approval.next_role !== reviewerRole))}
                       onClick={() => onResolveHold(tx.request_id, "APPROVE")}
                       className="px-3 py-1.5 rounded-md text-[12px] font-medium bg-approve/[0.08] text-approve border border-approve/25 hover:bg-approve/15 hover:border-approve/40 transition-colors"
                     >
-                      Approve
+                      {tx.scenario_tag ? "Simulation only" : "Approve"}
                     </button>
                     <button
                       disabled={pendingHolds.includes(tx.request_id)}
