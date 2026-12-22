@@ -132,6 +132,7 @@ class DecisionRecord(Base):
     token_usage = Column(JSON, nullable=True)
     razorpay_status = Column(String, default="not_sent")
     razorpay_ref = Column(String, nullable=True)
+    approval_workflow = Column(JSON, nullable=True)
     human_override = Column(String, nullable=True)
     resolved_by = Column(String, nullable=True)
     resolved_at = Column(DateTime, nullable=True)

@@ -4,7 +4,7 @@ from app.core.env import load_env
 
 load_env()
 from contextlib import asynccontextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 import asyncio
 import json
@@ -55,6 +55,7 @@ from app.core.audit_logger import AuditLogger
 from app.core.intelligence import processing_time
 from app.core.validation import paise
 from app.core.orchestrator import SentinelOrchestrator, ConflictError
+from app.core.approvals import progress as approval_progress
 from app.core.schemas import (
     PolicyIn,
     TransactionIn,
@@ -682,6 +683,11 @@ def _serialize_transaction(tx: TransactionRecord) -> dict:
         "reasons": decision.reasons if decision else [],
         "decided_by": decision.decided_by if decision else None,
         "human_override": decision.human_override if decision else None,
+        "approval": approval_progress(
+            decision.approval_workflow, datetime.now(timezone.utc)
+        )
+        if decision and not decision.human_override
+        else None,
         "razorpay_status": decision.razorpay_status if decision else None,
         "confidence": decision.confidence if decision else None,
         "model_version": decision.model_version if decision else None,
@@ -893,6 +899,37 @@ def evaluate_transaction(
         )
         .__dict__
     )
+
+
+@secured.get("/holds/{request_id}/history")
+def approval_history(
+    request_id: str,
+    db: Session = Depends(get_session),
+    principal: Principal = Depends(require_api_key),
+):
+    principal.require("admin", "owner", "reviewer")
+    tx = (
+        scoped(
+            db.query(TransactionRecord).options(joinedload(TransactionRecord.decision)),
+            principal,
+            db,
+        )
+        .filter(TransactionRecord.request_id == request_id)
+        .first()
+    )
+    if not tx or not tx.decision or not tx.decision.approval_workflow:
+        raise HTTPException(404, "No approval workflow")
+    record = tx.decision
+    return {
+        "request_id": request_id,
+        "workflow": record.approval_workflow,
+        "resolution": record.human_override,
+        "resolved_by": record.resolved_by,
+        "resolution_reason": record.resolution_reason,
+        "resolved_at": record.resolved_at.replace(tzinfo=timezone.utc)
+        if record.resolved_at
+        else None,
+    }
 
 
 @secured.post("/holds/{request_id}/resolve")

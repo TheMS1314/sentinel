@@ -281,9 +281,9 @@ export function Dashboard({ identity, onLogout }) {
     if (resolving.current.has(requestId)) return;
     resolving.current.add(requestId); setPendingHolds([...resolving.current]);
     try {
-      await api.resolveHold(requestId, verdict);
+      const result = await api.resolveHold(requestId, verdict);
       await refreshFeed(false);
-      pushToast(`Hold ${verdict === "APPROVE" ? "approved" : "blocked"}`, "success");
+      pushToast(result?.status === "awaiting_second_approval" ? "Vote recorded. A second approval is required." : `Hold ${verdict === "APPROVE" ? "approved" : "blocked"}`, "success");
     } catch (e) {
       setError(e.message);
       pushToast(`Couldn't resolve hold: ${e.message}`, "error");
@@ -354,6 +354,7 @@ export function Dashboard({ identity, onLogout }) {
                 <LiveFeed
                   transactions={transactions}
                   pendingHolds={pendingHolds}
+                  reviewerRole={identity.role}
                   canReview={["admin", "owner", "reviewer"].includes(identity.role)}
                   onResolveHold={handleResolveHold}
                   scenarioTags={scenarioTags}

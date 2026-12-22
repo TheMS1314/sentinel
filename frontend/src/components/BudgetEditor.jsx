@@ -13,6 +13,27 @@ function paise(raw) {
   return amount;
 }
 
+function ReviewSettings({ index, saved }) {
+  const [enabled, setEnabled] = useState(Boolean(saved));
+  return <div className="mt-3 space-y-2">
+    <label>Independent approvals
+      <select className="input mt-1" name={"reviewMode"+index} value={enabled ? "on" : "off"} onChange={e=>setEnabled(e.target.value==="on")}>
+        <option value="off">Standard review</option>
+        <option value="on">Reviewer and owner thresholds</option>
+      </select>
+    </label>
+    {enabled && <>
+      <p>At the first amount a reviewer must approve. At the second, a separate owner must also approve. Escalation transfers each remaining step to an independent admin. Expired requests cannot be approved.</p>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Limit name={"review"+index} label="Review from (₹)" value={saved?.review_from}/>
+        <Limit name={"dual"+index} label="Two approvals from (₹)" value={saved?.dual_from}/>
+        <label>Escalate after (minutes)<input className="input mt-1" type="number" min="1" max="10079" required name={"escalate"+index} defaultValue={saved?.escalate_minutes ?? 30}/></label>
+        <label>Expire after (minutes)<input className="input mt-1" type="number" min="2" max="10080" required name={"expire"+index} defaultValue={saved?.expire_minutes ?? 60}/></label>
+      </div>
+    </>}
+  </div>;
+}
+
 function Limit({ label, name, value, used }) {
   return <label className="block min-w-0">
     {label}
@@ -52,7 +73,17 @@ export default function BudgetEditor({ org }) {
         if (departments.has(department) && departments.get(department)!==amount)
           throw new Error("Teams in the same department must use the same department limit.");
         departments.set(department,amount);
-        return [team_id, {department,limit:paise(data.get("team"+i)),per_agent:paise(data.get("agent"+i))}];
+        const allocation = {department,limit:paise(data.get("team"+i)),per_agent:paise(data.get("agent"+i))};
+        if (data.get("reviewMode"+i)==="on") {
+          const review_from=paise(data.get("review"+i));
+          const dual_from=paise(data.get("dual"+i));
+          const escalate_minutes=Number(data.get("escalate"+i));
+          const expire_minutes=Number(data.get("expire"+i));
+          if (review_from>dual_from || escalate_minutes>=expire_minutes)
+            throw new Error("Check threshold order and set escalation before expiry.");
+          allocation.approvals={review_from,dual_from,escalate_minutes,expire_minutes};
+        } else if (state.limits?.teams[team_id]?.approvals) allocation.approvals=null;
+        return [team_id,allocation];
       });
       load({expected_version:state.version,organization:paise(data.get("organization")),
         departments:Object.fromEntries(departments),teams:Object.fromEntries(teams)});
@@ -88,6 +119,7 @@ export default function BudgetEditor({ org }) {
               <Limit name={"team"+i} label="Team limit (₹)" value={saved?.limit}/>
               <Limit name={"agent"+i} label="Per-agent limit (₹)" value={saved?.per_agent}/>
             </div>
+            <ReviewSettings index={i} saved={saved?.approvals}/>
           </fieldset>;
         })}
         <p>Zero stops new approvals. Open orders and uncertain payments carry forward. Lowering a limit does not cancel existing commitments.</p>
