@@ -5,6 +5,9 @@ from psycopg2 import sql
 from sqlalchemy import text
 
 IMMUTABLE = (
+    "organizations",
+    "budget_plans",
+    "teams",
     "transactions",
     "review_events",
     "provider_events",
@@ -25,8 +28,18 @@ MUTABLE = (
     "provider_bindings",
 )
 LIMITED = {
+    "approval_deliveries": (
+        "state",
+        "attempts",
+        "next_attempt_at",
+        "lease_token",
+        "lease_expires_at",
+        "last_error",
+        "delivered_at",
+    ),
     "policies": ("active",),
     "decisions": (
+        "approval_workflow",
         "razorpay_status",
         "razorpay_ref",
         "human_override",
@@ -185,6 +198,12 @@ def validate(db):
             "SELECT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=current_user)"
         )
     ).scalar_one()
+    if not db.execute(
+        text(
+            "SELECT has_column_privilege(current_user,'public.decisions','approval_workflow','UPDATE') AND has_column_privilege(current_user,'public.approval_deliveries','state','UPDATE')"
+        )
+    ).scalar_one():
+        raise RuntimeError("Runtime approval grants missing. Reapply database grants")
     if elevated or writable or erasable or immutable_updates or memberships:
         raise RuntimeError(
             "Runtime database role has excessive privileges; use the provisioned restricted role"
@@ -203,3 +222,33 @@ if __name__ == "__main__":
         os.environ.get("SENTINEL_RUNTIME_DB_PASSWORD", ""),
     )
     print("Runtime database grants applied; no credential was printed")
+
+
+def validate_tenant_reads(db):
+    """Check that row security actually applies to the deployed runtime role."""
+    protected = {
+        "approval_deliveries",
+        "teams",
+        "organizations",
+        "budget_plans",
+        "policies",
+        "merchant_identities",
+        "transactions",
+        "decisions",
+        "payments",
+        "review_events",
+        "intelligence_assessments",
+    }
+    enabled = set(
+        db.execute(
+            text("""
+        SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_policy p ON p.polrelid=c.oid
+        WHERE n.nspname='public' AND row_security_active(c.oid)
+        GROUP BY c.relname HAVING count(*)=2 AND
+        bool_and(p.polname IN ('service_access','scoped_reads'))
+    """)
+        ).scalars()
+    )
+    if not protected.issubset(enabled):
+        raise RuntimeError("Tenant row security is incomplete for this runtime role")

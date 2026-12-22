@@ -203,3 +203,122 @@ def test_upgrade_preserves_existing_provider_evidence_and_keeps_refresh_opt_in(
             )
         ).one()
         assert evidence == ("e", 80, "retained-hash", 0)
+
+
+def test_tenant_directory_and_restricted_reads(migration_database):
+    from app.models.db import (
+        SessionLocal,
+        Organization,
+        Team,
+        PolicyRecord,
+        TransactionRecord,
+        DecisionRecord,
+        PaymentRecord,
+    )
+    from app.core.auth import Principal
+
+    url, engine = migration_database
+    upgrade(url)
+    with SessionLocal(bind=engine) as db:
+        for key in ("a", "b"):
+            db.add(Organization(organization_id=key, name=key, created_by="admin"))
+            db.flush()
+            db.add(
+                Team(
+                    team_id="orgteam:" + key,
+                    organization_id=key,
+                    name="Research",
+                    created_by="admin",
+                )
+            )
+            db.add(
+                PolicyRecord(
+                    policy_id=key,
+                    agent_id=key,
+                    owner_human_id="orgteam:" + key,
+                    policy_json={},
+                )
+            )
+            db.add(
+                TransactionRecord(
+                    request_id=key,
+                    agent_id=key,
+                    merchant_name="test",
+                    merchant_category="test",
+                    amount=1,
+                    requested_at_iso="2026-01-01T00:00:00Z",
+                    requested_at_hour=0,
+                    stated_intent="test",
+                )
+            )
+            db.flush()
+            db.add(
+                DecisionRecord(
+                    request_id=key,
+                    verdict="APPROVE",
+                    reasons=[],
+                    checked_rules=[],
+                    decided_by="test",
+                )
+            )
+            db.add(PaymentRecord(request_id=key, amount_paise=100))
+        db.commit()
+        assert db.query(Team).count() == 2
+    if engine.dialect.name != "postgresql":
+        return
+
+    # Exercise the real migration using a non-owner without BYPASSRLS.
+    role = "reader_" + uuid.uuid4().hex
+    with engine.connect() as conn:
+        schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+        assert schema.startswith("migration_")
+        conn.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN NOBYPASSRLS")
+        conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+        conn.exec_driver_sql(
+            f"GRANT SELECT,INSERT ON ALL TABLES IN SCHEMA {schema} TO {role}"
+        )
+        conn.commit()
+        try:
+            for key in ("a", "b", "a"):
+                with SessionLocal(
+                    bind=conn,
+                    info={"reader": Principal(key, "owner", "orgteam:" + key)},
+                ) as scoped:
+                    scoped.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                    for model, field in [
+                        (Organization, "organization_id"),
+                        (Team, "organization_id"),
+                        (PolicyRecord, "agent_id"),
+                        (TransactionRecord, "agent_id"),
+                        (DecisionRecord, "request_id"),
+                        (PaymentRecord, "request_id"),
+                    ]:
+                        assert getattr(scoped.query(model).one(), field) == key
+                    scoped.commit()
+                with conn.begin():
+                    conn.exec_driver_sql(f"SET LOCAL ROLE {role}")
+                    assert (
+                        conn.exec_driver_sql(
+                            "SELECT count(*) FROM payments"
+                        ).scalar_one()
+                        == 0
+                    )
+            with SessionLocal(
+                bind=conn,
+                info={"reader": Principal("robot", "agent", "orgteam:b", ("a", "b"))},
+            ) as scoped:
+                scoped.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                assert scoped.query(PolicyRecord).one().agent_id == "b"
+                assert scoped.query(Team).count() == 0
+                with pytest.raises(sa.exc.DBAPIError, match="row-level security"):
+                    scoped.execute(
+                        sa.text(
+                            "INSERT INTO organizations VALUES ('x','X','fake',CURRENT_TIMESTAMP)"
+                        )
+                    )
+                scoped.rollback()
+        finally:
+            conn.rollback()
+            conn.exec_driver_sql(f"DROP OWNED BY {role}")
+            conn.exec_driver_sql(f"DROP ROLE {role}")
+            conn.commit()

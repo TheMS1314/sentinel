@@ -267,3 +267,101 @@ def test_reconciliation_rechecks_admin_version_after_provider_io(db):
     assert result.status_code == 401
     db.expire_all()
     assert db.get(PaymentRecord, req.request_id).state == "pending"
+
+
+@pytest.mark.parametrize(
+    "subject", ["internal", "legacy", "system", "privileged-operator"]
+)
+def test_reserved_service_identity_cannot_be_issued(db, subject, monkeypatch):
+    from app.core.auth import credentials, principal_from_row
+
+    with pytest.raises(HTTPException) as error:
+        action(db, subject, "create", 0, role="admin")
+    assert error.value.status_code == 422
+    monkeypatch.setenv(
+        "SENTINEL_CREDENTIALS",
+        json.dumps([dict(subject=subject, key=KEY, role="admin")]),
+    )
+    with pytest.raises(RuntimeError):
+        credentials()
+    assert (
+        principal_from_row(
+            ServiceCredential(subject=subject, active=True, role="admin"),
+            now=datetime.now(timezone.utc),
+        )
+        is None
+    )
+
+
+def test_scope_change_cannot_upgrade_old_key_or_browser_session(db):
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    old = action(
+        db, "operator", "create", 0, role="owner", owner_id="o", expires_at=expiry
+    )
+    client = TestClient(app)
+    assert (
+        client.post(
+            "/auth/login",
+            json={"credential": old["credential"]},
+            headers={"Origin": "http://localhost:5173"},
+        ).status_code
+        == 200
+    )
+    new = action(db, "operator", "scope", 1, role="admin")
+    assert client.get("/auth/me").status_code == 401
+    with pytest.raises(HTTPException):
+        authenticate(old["credential"])
+    assert authenticate(new["credential"]).role == "admin"
+    assert new["principal"]["expires_at"] == old["principal"]["expires_at"]
+    action(db, "operator", "revoke", 2)
+    with pytest.raises(HTTPException):
+        action(db, "operator", "scope", 3, role="admin")
+
+
+def test_scenarios_cannot_dispatch_or_be_replayed_as_purchases(db):
+    from app.models.db import PaymentRecord, TransactionRecord
+
+    p = make_policy(db)
+    order = request(p)
+    client = TestClient(app)
+    with (
+        patch("app.api.main.PurchasingAgent.run", return_value=[order]),
+        patch.object(SentinelOrchestrator, "dispatch_payment") as dispatch,
+    ):
+        result = client.post(
+            "/simulate",
+            json=dict(agent_id=p.agent_id, mode="well_behaved"),
+            headers={"X-API-Key": KEY},
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["results"][0]["decision"]["verdict"] == "APPROVE"
+        queued = request(p)
+        result = _process_single_evaluation(
+            dict(
+                queued.__dict__,
+                _submitted_by="shared-admin",
+                _submitted_version=1,
+                scenario_tag="well_behaved",
+            )
+        )
+        assert result["verdict"] == "APPROVE"
+        for item in (order, queued):
+            assert db.get(PaymentRecord, item.request_id) is None
+            assert (
+                db.query(TransactionRecord)
+                .filter_by(request_id=item.request_id)
+                .one()
+                .submitted_by
+                == "shared-admin"
+            )
+            with pytest.raises(ConflictError, match="execution context"):
+                SentinelOrchestrator(db).evaluate_transaction(
+                    p, item, actor_id="shared-admin"
+                )
+        dispatch.assert_not_called()
+
+
+def test_production_queue_requires_authenticated_submitter(monkeypatch):
+    monkeypatch.setenv("SENTINEL_ENV", "production")
+    with pytest.raises(ValueError, match="submitting authority"):
+        _process_single_evaluation({"agent_id": "test"})
