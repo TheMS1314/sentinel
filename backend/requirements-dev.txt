@@ -20,7 +20,7 @@ platformdirs==4.14.5
 pluggy==1.7.0
 py-serializable==2.2.0
 Pygments==2.21.0
-pyparsing==3.3.3
+pyparsing==3.3.4
 pytest==9.2.0
 pytest-timeout==2.4.0
 rich==15.0.0
