@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 WORKDIR /shadow
 COPY app/models/policy.py app/models/
 COPY app/core/validation.py app/core/rule_engine.py app/core/private_artifacts.py app/core/
