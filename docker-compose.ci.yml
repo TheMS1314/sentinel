@@ -14,6 +14,10 @@ services:
     security_opt: [no-new-privileges:true]
   backend1: &alerts-backend
     environment:
+      SENTINEL_APPROVAL_WEBHOOK_URL: https://alerts:8443/approvals
+      SENTINEL_APPROVAL_ALLOWED_HOSTS: alerts
+      SENTINEL_APPROVAL_SIGNING_SECRET: ci-synthetic-alert-signing-secret-32plus
+      SENTINEL_APPROVAL_CA_BUNDLE: /certs/server.crt
       SENTINEL_ALERT_WEBHOOK_URL: https://alerts:8443/events
       SENTINEL_ALERT_ALLOWED_HOSTS: alerts
       SENTINEL_ALERT_SIGNING_SECRET: ci-synthetic-alert-signing-secret-32plus

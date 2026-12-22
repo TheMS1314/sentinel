@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0010_shared_budgets"
+SCHEMA_REVISION = "0012_approval_events"

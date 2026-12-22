@@ -218,3 +218,11 @@ def test_block_and_smallest_amount():
         assert (
             sdk.evaluate(Purchase(**(ORDER | {"amount_paise": 1}))).verdict == "BLOCK"
         )
+
+
+def test_invalid_content_encoding_is_an_unknown_outcome():
+    def handler(req):
+        raise httpx.DecodingError("unreadable response", request=req)
+
+    with client(handler, retries=0) as sdk, pytest.raises(OutcomeUnknown):
+        sdk.evaluate(Purchase(**ORDER))

@@ -43,3 +43,21 @@ it("preserves the draft on a stale version and lets the administrator refresh",a
   fireEvent.click(screen.getByText("Reload saved limits"));
   await screen.findByDisplayValue("500.00");
 });
+
+it("publishes team approval rules in paise and rejects escalation after expiry", async()=>{
+  await editor();
+  api.publishBudget.mockResolvedValue({...saved,version:5});
+  fireEvent.change(screen.getAllByRole("combobox")[0],{target:{value:"on"}});
+  fireEvent.change(screen.getByLabelText("Review from (₹)"),{target:{value:"50.01"}});
+  fireEvent.change(screen.getByLabelText("Two approvals from (₹)"),{target:{value:"100"}});
+  fireEvent.change(screen.getByLabelText("Expire after (minutes)"),{target:{value:"20"}});
+  fireEvent.click(screen.getByText("Publish budget"));
+  await screen.findByText(/escalation before expiry/);
+  expect(api.publishBudget).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Expire after (minutes)"),{target:{value:"90"}});
+  fireEvent.click(screen.getByText("Publish budget"));
+  await screen.findByText(/Published version 5/);
+  expect(api.publishBudget.mock.calls[0][1].teams.a.approvals).toEqual({
+    review_from:5001,dual_from:10000,escalate_minutes:30,expire_minutes:90
+  });
+});

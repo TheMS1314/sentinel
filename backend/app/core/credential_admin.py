@@ -4,7 +4,12 @@ from datetime import timezone
 import os
 import secrets
 from fastapi import HTTPException
-from app.core.auth import credentials, digest, assert_current_principal
+from app.core.auth import (
+    RESERVED_SUBJECTS,
+    credentials,
+    digest,
+    assert_current_principal,
+)
 from app.core.intelligence import control_event, processing_time, utc
 from app.core.locking import agent_transaction
 from app.models.db import ServiceCredential
@@ -68,6 +73,8 @@ def change(db, actor, body):
     key = None
     with agent_transaction(db, AUTH_LOCK):
         assert_current_principal(actor, db)
+        if body.subject in RESERVED_SUBJECTS and body.action != "revoke":
+            raise HTTPException(422, "Reserved service identity")
         now = processing_time(db)
         if body.expires_at is not None and utc(body.expires_at) <= now:
             raise HTTPException(422, "Use a future timezone-aware expiry")
@@ -117,6 +124,7 @@ def change(db, actor, body):
                     db.query(ServiceCredential)
                     .filter(
                         ServiceCredential.subject != row.subject,
+                        ServiceCredential.subject.notin_(RESERVED_SUBJECTS),
                         ServiceCredential.role == "admin",
                         ServiceCredential.active.is_(True),
                         ServiceCredential.expires_at.is_(None),
@@ -127,11 +135,14 @@ def change(db, actor, body):
                     raise HTTPException(
                         409, "Keep at least one active administrator without an expiry"
                     )
-        if body.action in ("create", "rotate"):
+        if body.action == "scope" and not row.active:
+            raise HTTPException(409, "Cannot rescope a revoked credential")
+        if body.action in ("create", "rotate", "scope"):
             key = secrets.token_urlsafe(32)
             row.key_hash = digest(key)
             row.active = True
-            row.expires_at = body.expires_at
+            if body.action != "scope":
+                row.expires_at = body.expires_at
         if body.action == "revoke":
             row.active = False
         if body.action == "scope":

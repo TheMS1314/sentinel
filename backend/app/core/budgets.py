@@ -104,18 +104,16 @@ def totals(db, org, month, teams):
     return result
 
 
-def shared_check(db, org, policy, request, actor, *, journal):
+def shared_check(db, org, policy, request, actor, *, journal, plan):
     """Check all levels under the organization lock until reservation commit."""
     if org is None:
         return None
     # Only serialize the last spending decision, never the risk or semantic work.
-    lock_organization(db, org)
     stamp = utc_timestamp(request.requested_at_iso)
     if stamp.strftime("%Y-%m-%dT%H") != processing_time(db).astimezone(
         timezone.utc
     ).strftime("%Y-%m-%dT%H"):
         return "budget_clock"
-    plan = latest(db, org)
     team_id = policy.owner_human_id
     if plan is None or team_id not in plan.limits["teams"]:
         return "budget_unassigned"
@@ -153,7 +151,7 @@ def shared_check(db, org, policy, request, actor, *, journal):
                 version=plan.version,
                 month=month,
                 amount_paise=amount,
-                result=failure or "reserved",
+                result=failure or "within_limit",
             ),
         )
     return failure

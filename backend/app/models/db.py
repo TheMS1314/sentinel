@@ -132,6 +132,7 @@ class DecisionRecord(Base):
     token_usage = Column(JSON, nullable=True)
     razorpay_status = Column(String, default="not_sent")
     razorpay_ref = Column(String, nullable=True)
+    approval_workflow = Column(JSON, nullable=True)
     human_override = Column(String, nullable=True)
     resolved_by = Column(String, nullable=True)
     resolved_at = Column(DateTime, nullable=True)
@@ -475,3 +476,24 @@ class BudgetPlan(Base):
     limits = Column(JSON, nullable=False)
     published_by = Column(String, nullable=False)
     published_at = Column(DateTime, nullable=False, default=now_utc)
+
+
+class ApprovalDelivery(Base):
+    __tablename__ = "approval_deliveries"
+    __table_args__ = (
+        Index("ix_approval_due", "destination", "state", "next_attempt_at"),
+        Index("ix_approval_request", "request_id"),
+    )
+    event_id = Column(String, primary_key=True)
+    request_id = Column(String, nullable=False)
+    destination = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    state = Column(String, nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0)
+    next_attempt_at = Column(DateTime, nullable=False)
+    lease_token = Column(String)
+    lease_expires_at = Column(DateTime)
+    last_error = Column(String)
+    delivered_at = Column(DateTime)
+    created_at = Column(DateTime, nullable=False, default=now_utc)

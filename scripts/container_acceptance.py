@@ -648,7 +648,19 @@ def tenant_acceptance():
             expected_version=0,
             organization=10000,
             departments={"research": 8000},
-            teams={scope: dict(department="research", limit=6000, per_agent=5000)},
+            teams={
+                scope: dict(
+                    department="research",
+                    limit=6000,
+                    per_agent=5000,
+                    approvals=dict(
+                        review_from=100,
+                        dual_from=100,
+                        escalate_minutes=5,
+                        expire_minutes=10,
+                    ),
+                )
+            },
         )
         check(
             f"budget_owner_denied_{index}",
@@ -673,6 +685,51 @@ def tenant_acceptance():
             f"budget_no_reservation_{index}",
             status == 200 and account["committed"]["organization"] == 0,
         )
+        if index == 0:
+            status, credential = http(
+                "/api/credentials",
+                dict(
+                    subject="team-checker",
+                    action="create",
+                    expected_version=0,
+                    role="reviewer",
+                    owner_id=scope,
+                ),
+            )
+            check("approval_checker", status == 200)
+            order = dict(purchase(), agent_id="team-agent-0")
+            status, held = http("/api/transactions/evaluate", order, key=key)
+            check("approval_request", status == 200 and held["verdict"] == "HOLD")
+            rid = order["request_id"]
+            status, vote = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="APPROVE", reason="Test invoice"),
+                key=credential["credential"],
+            )
+            check(
+                "approval_persisted",
+                status == 200 and vote["status"] == "awaiting_second_approval",
+            )
+            path = "/api/ops/approval-events?request_id=" + rid
+            check("approval_delivery_owner_denied", http(path, key=key)[0] == 403)
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                status, events = http(path)
+                if status == 200 and events["counts"].get("delivered") == 2:
+                    break
+                time.sleep(1)
+            check(
+                "signed_approval_events",
+                status == 200 and events["counts"].get("delivered") == 2,
+            )
+            status, _ = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="BLOCK", reason="Close test hold"),
+            )
+            check(
+                "approval_timers_cancelled",
+                status == 200 and http(path)[1]["counts"].get("cancelled") == 2,
+            )
     for index, key in enumerate(owners):
         status, visible = http("/api/organizations", key=key)
         check(
