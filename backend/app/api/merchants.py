@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field, field_validator
 from sqlalchemy.orm import Session
 from app.core.auth import Principal, require_api_key, assert_current_principal
+from app.core.auth import reader_session, require_known_team
 from app.core.rate_limit import enforce_rate_limit
 from app.core.schemas import StrictModel, ID
 from app.core.intelligence_schemas import normalize_domain
@@ -58,7 +59,8 @@ def view(row):
 
 @router.get("")
 def list_merchants(
-    db: Session = Depends(get_session), principal: Principal = Depends(require_api_key)
+    db: Session = Depends(reader_session),
+    principal: Principal = Depends(require_api_key),
 ):
     query = db.query(MerchantIdentity)
     principal.require("admin", "owner", "reviewer")
@@ -80,6 +82,7 @@ def save_merchant(
         raise HTTPException(403, "Cannot enroll another owner's merchant")
     with agent_transaction(db, GUARD_LOCK):
         assert_current_principal(principal, db)
+        require_known_team(db, body.owner_id)
         row = (
             db.query(MerchantIdentity)
             .filter_by(merchant_id=body.merchant_id)

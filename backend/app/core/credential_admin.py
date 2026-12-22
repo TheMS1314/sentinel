@@ -4,7 +4,12 @@ from datetime import timezone
 import os
 import secrets
 from fastapi import HTTPException
-from app.core.auth import credentials, digest, assert_current_principal
+from app.core.auth import (
+    RESERVED_SUBJECTS,
+    credentials,
+    digest,
+    assert_current_principal,
+)
 from app.core.intelligence import control_event, processing_time, utc
 from app.core.locking import agent_transaction
 from app.models.db import ServiceCredential
@@ -68,6 +73,8 @@ def change(db, actor, body):
     key = None
     with agent_transaction(db, AUTH_LOCK):
         assert_current_principal(actor, db)
+        if body.subject in RESERVED_SUBJECTS and body.action != "revoke":
+            raise HTTPException(422, "Reserved service identity")
         now = processing_time(db)
         if body.expires_at is not None and utc(body.expires_at) <= now:
             raise HTTPException(422, "Use a future timezone-aware expiry")
@@ -78,6 +85,8 @@ def change(db, actor, body):
             .with_for_update()
             .first()
         )
+        if body.action in ("scope", "create"):
+            validate_team(db, body, row)
         if body.action == "create":
             if row is not None:
                 raise HTTPException(
@@ -115,6 +124,7 @@ def change(db, actor, body):
                     db.query(ServiceCredential)
                     .filter(
                         ServiceCredential.subject != row.subject,
+                        ServiceCredential.subject.notin_(RESERVED_SUBJECTS),
                         ServiceCredential.role == "admin",
                         ServiceCredential.active.is_(True),
                         ServiceCredential.expires_at.is_(None),
@@ -125,11 +135,14 @@ def change(db, actor, body):
                     raise HTTPException(
                         409, "Keep at least one active administrator without an expiry"
                     )
-        if body.action in ("create", "rotate"):
+        if body.action == "scope" and not row.active:
+            raise HTTPException(409, "Cannot rescope a revoked credential")
+        if body.action in ("create", "rotate", "scope"):
             key = secrets.token_urlsafe(32)
             row.key_hash = digest(key)
             row.active = True
-            row.expires_at = body.expires_at
+            if body.action != "scope":
+                row.expires_at = body.expires_at
         if body.action == "revoke":
             row.active = False
         if body.action == "scope":
@@ -151,3 +164,35 @@ def change(db, actor, body):
         if key
         else "Shared authority updated",
     }
+
+
+def validate_team(db, body, previous):
+    """One human or workload credential belongs to at most one team."""
+    from app.models.db import PolicyRecord, Team
+
+    managed = body.owner_id.startswith("orgteam:")
+    if previous and (managed or previous.owner_id.startswith("orgteam:")):
+        if previous.owner_id != body.owner_id or previous.role != body.role:
+            raise HTTPException(
+                409, "Revoke and issue a new team credential for a role or team change"
+            )
+    if managed:
+        if body.role == "admin" or db.get(Team, body.owner_id) is None:
+            raise HTTPException(422, "Select a valid team and a non-platform role")
+        if body.role != "agent" and body.agent_ids:
+            raise HTTPException(422, "Human roles have team-wide access")
+    if body.role == "agent":
+        rows = (
+            db.query(PolicyRecord.agent_id, PolicyRecord.owner_human_id)
+            .filter(
+                PolicyRecord.agent_id.in_(body.agent_ids), PolicyRecord.active.is_(True)
+            )
+            .all()
+        )
+        if managed and len(rows) != len(set(body.agent_ids)):
+            raise HTTPException(422, "Each team agent needs an active policy")
+        if any(
+            owner != body.owner_id and (managed or owner.startswith("orgteam:"))
+            for _, owner in rows
+        ):
+            raise HTTPException(422, "Agent is outside the selected team")

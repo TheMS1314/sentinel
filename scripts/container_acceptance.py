@@ -51,14 +51,14 @@ def compose(*args, input=None):
     ).stdout
 
 
-def http(path, body=None, method=None):
+def http(path, body=None, method=None, *, key=KEY):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         BASE + path,
         data=data,
         method=method,
         headers={
-            "X-API-Key": KEY,
+            "X-API-Key": key,
             "Content-Type": "application/json",
             "Origin": "http://127.0.0.1:8000",
         },
@@ -611,6 +611,144 @@ count = compose(
     bid,
 )
 check("scheduled_provider_replica_claim_is_unique", int(count.decode().strip()) == 1)
+
+
+def tenant_acceptance():
+    owners = []
+    for index in range(2):
+        status, org = http("/api/organizations", {"name": f"Pilot {index}"})
+        check(f"organization_{index}", status == 201)
+        status, team = http(
+            "/api/organizations/" + org["organization_id"] + "/teams",
+            {"name": "Research"},
+        )
+        check(f"team_{index}", status == 201)
+        scope = team["team_id"]
+        status, issued = http(
+            "/api/credentials",
+            dict(
+                subject=f"team-owner-{index}",
+                action="create",
+                expected_version=0,
+                role="owner",
+                owner_id=scope,
+            ),
+        )
+        check(f"membership_{index}", status == 200)
+        key = issued["credential"]
+        owners.append(key)
+        status, _ = http(
+            "/api/policies",
+            dict(policy, agent_id=f"team-agent-{index}", owner_human_id=scope),
+            key=key,
+        )
+        check(f"team_policy_{index}", status == 200)
+        budget_url = "/api/organizations/" + org["organization_id"] + "/budget"
+        proposal = dict(
+            expected_version=0,
+            organization=10000,
+            departments={"research": 8000},
+            teams={
+                scope: dict(
+                    department="research",
+                    limit=6000,
+                    per_agent=5000,
+                    approvals=dict(
+                        review_from=100,
+                        dual_from=100,
+                        escalate_minutes=5,
+                        expire_minutes=10,
+                    ),
+                )
+            },
+        )
+        check(
+            f"budget_owner_denied_{index}",
+            http(budget_url, proposal, key=key)[0] == 403,
+        )
+        status, published = http(budget_url, proposal)
+        check(f"budget_published_{index}", status == 200 and published["version"] == 1)
+        check(f"budget_stale_version_{index}", http(budget_url, proposal)[0] == 409)
+        status, blocked = http(
+            "/api/transactions/evaluate",
+            dict(purchase(), agent_id=f"team-agent-{index}", amount=51),
+            key=key,
+        )
+        check(
+            f"budget_agent_limit_{index}",
+            status == 200
+            and blocked["verdict"] == "BLOCK"
+            and "budget_agent" in blocked["checked_rules"],
+        )
+        status, account = http(budget_url)
+        check(
+            f"budget_no_reservation_{index}",
+            status == 200 and account["committed"]["organization"] == 0,
+        )
+        if index == 0:
+            status, credential = http(
+                "/api/credentials",
+                dict(
+                    subject="team-checker",
+                    action="create",
+                    expected_version=0,
+                    role="reviewer",
+                    owner_id=scope,
+                ),
+            )
+            check("approval_checker", status == 200)
+            order = dict(purchase(), agent_id="team-agent-0")
+            status, held = http("/api/transactions/evaluate", order, key=key)
+            check("approval_request", status == 200 and held["verdict"] == "HOLD")
+            rid = order["request_id"]
+            status, vote = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="APPROVE", reason="Test invoice"),
+                key=credential["credential"],
+            )
+            check(
+                "approval_persisted",
+                status == 200 and vote["status"] == "awaiting_second_approval",
+            )
+            path = "/api/ops/approval-events?request_id=" + rid
+            check("approval_delivery_owner_denied", http(path, key=key)[0] == 403)
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                status, events = http(path)
+                if status == 200 and events["counts"].get("delivered") == 2:
+                    break
+                time.sleep(1)
+            check(
+                "signed_approval_events",
+                status == 200 and events["counts"].get("delivered") == 2,
+            )
+            status, _ = http(
+                "/api/holds/" + rid + "/resolve",
+                dict(human_verdict="BLOCK", reason="Close test hold"),
+            )
+            check(
+                "approval_timers_cancelled",
+                status == 200 and http(path)[1]["counts"].get("cancelled") == 2,
+            )
+    for index, key in enumerate(owners):
+        status, visible = http("/api/organizations", key=key)
+        check(
+            f"organization_scope_{index}",
+            status == 200 and [r["name"] for r in visible] == [f"Pilot {index}"],
+        )
+        status, visible = http("/api/policies", key=key)
+        check(
+            f"policy_scope_{index}",
+            status == 200
+            and [r["agent_id"] for r in visible] == [f"team-agent-{index}"],
+        )
+        check(
+            f"team_denial_{index}",
+            http(f"/api/policies/team-agent-{1 - index}/budget", key=key)[0] == 403,
+        )
+
+
+tenant_acceptance()
 report["images"] = compose("images", "--format", "json").decode()
 artifacts = ROOT / "artifacts"
 artifacts.mkdir(exist_ok=True)

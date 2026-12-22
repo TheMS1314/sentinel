@@ -13,6 +13,7 @@ from fastapi import Request, HTTPException
 from app.models.db import SessionLocal, BrowserSession, ServiceCredential
 from app.core.intelligence import processing_time, utc
 
+RESERVED_SUBJECTS = frozenset({"internal", "legacy", "system", "privileged-operator"})
 DEV_DEFAULT_KEY = "dev-only-insecure-key-change-me"
 
 
@@ -32,7 +33,16 @@ class Principal:
         if self.role == "admin":
             return True
         if self.role == "agent":
-            return agent_id in self.agent_ids
+            if agent_id not in self.agent_ids:
+                return False
+            from app.models.db import PolicyRecord
+
+            return (
+                agent_policies(self, db)
+                .filter(PolicyRecord.agent_id == agent_id)
+                .first()
+                is not None
+            )
         from app.models.db import PolicyRecord
 
         return (
@@ -52,7 +62,9 @@ def credentials():
             raise RuntimeError("Credential subjects and keys must be unique")
         for row in configured:
             if (
-                not row.get("subject")
+                not isinstance(row.get("subject"), str)
+                or not row["subject"].strip()
+                or row["subject"] in RESERVED_SUBJECTS
                 or not isinstance(row.get("key"), str)
                 or len(row.get("key", "")) < 32
                 or not row["key"].isascii()
@@ -85,7 +97,12 @@ def database_authority():
 
 
 def principal_from_row(row, *, now):
-    if not row or not row.active or (row.expires_at and utc(row.expires_at) <= now):
+    if (
+        not row
+        or row.subject in RESERVED_SUBJECTS
+        or not row.active
+        or (row.expires_at and utc(row.expires_at) <= now)
+    ):
         return None
     return Principal(
         row.subject, row.role, row.owner_id, tuple(row.agent_ids), row.version
@@ -213,3 +230,31 @@ def assert_current_principal(principal, db):
         raise HTTPException(
             401, "Credential was revoked or changed during the operation"
         )
+
+
+def agent_policies(principal, db):
+    """Legacy unbound workloads cannot acquire a managed team's agents."""
+    from app.models.db import PolicyRecord
+
+    query = db.query(PolicyRecord.agent_id).filter(
+        PolicyRecord.agent_id.in_(principal.agent_ids)
+    )
+    if principal.owner_id:
+        return query.filter(PolicyRecord.owner_human_id == principal.owner_id)
+    return query.filter(~PolicyRecord.owner_human_id.startswith("orgteam:"))
+
+
+def reader_session(request: Request):
+    # Secured routers authenticate before resolving their endpoint dependencies.
+    principal = getattr(request.state, "principal", None)
+    if principal is None:
+        raise HTTPException(401, "Sign in required")
+    with SessionLocal(info={"reader": principal}) as db:
+        yield db
+
+
+def require_known_team(db, owner_id):
+    from app.models.db import Team
+
+    if owner_id.startswith("orgteam:") and db.get(Team, owner_id) is None:
+        raise HTTPException(422, "Unknown team scope")
