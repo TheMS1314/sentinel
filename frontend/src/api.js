@@ -60,6 +60,7 @@ export const api = {
   providers: () => request('/providers'),
   bindProvider: body => request('/providers/bindings',{method:'POST',body:JSON.stringify(body)}),
   refreshProvider: id => request(`/providers/bindings/${id}/refresh`,{method:'POST'}),
+  financeAudit: id => request("/finance/audit/" + encodeURIComponent(id)),
   approvalEvents: state => request("/ops/approval-events" + qs({state})),
   approvalEvent: id => request("/ops/approval-events/" + id),
   retryApprovalEvent: (id, reason) => request("/ops/approval-events/" + id + "/retry", {method:"POST", body:JSON.stringify({reason})}),

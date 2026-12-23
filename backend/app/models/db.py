@@ -497,3 +497,16 @@ class ApprovalDelivery(Base):
     last_error = Column(String)
     delivered_at = Column(DateTime)
     created_at = Column(DateTime, nullable=False, default=now_utc)
+
+
+from app.models.ledger_v1 import tables as ledger_tables
+
+_lines, _journal = ledger_tables(Base.metadata)
+
+
+class SettlementLine(Base):
+    __table__ = _lines
+
+
+class LedgerTransfer(Base):
+    __table__ = _journal
