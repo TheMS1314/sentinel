@@ -1,5 +1,6 @@
 """Administrator incident handling and protected low-cardinality metrics."""
 
+from app.core.finance_scan import status as finance_status
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import Field, UUID4
 from typing import Literal
@@ -69,6 +70,7 @@ def summary(
 ):
     principal.require("admin")
     return {
+        "finance_scan": finance_status(db),
         "delivery": "configured" if endpoint() else "not_configured",
         "incidents": dict(
             db.query(Incident.state, func.count()).group_by(Incident.state)

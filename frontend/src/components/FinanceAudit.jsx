@@ -12,7 +12,7 @@ function download(report) {
   setTimeout(() => URL.revokeObjectURL(link.href),1000);
 }
 
-export default function FinanceAudit() {
+export default function FinanceAudit({scan}) {
   const [id,setId] = useState("");
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
@@ -32,6 +32,12 @@ export default function FinanceAudit() {
   return <section className="space-y-3 border-t border-border pt-5 text-sm text-textmuted">
     <h3 className="font-semibold text-text">Financial reconciliation</h3>
     <p>Test payments in INR. Refunds are recorded separately and do not restore spending limits.</p>
+    {scan ? <div className="space-y-1">
+      <p>Automatic scan {scan.in_progress ? "in progress" : "complete"} · {scan.checked} checked · {scan.flagged} flagged</p>
+      <p>Last check {new Date(scan.checked_at).toLocaleString()} · Last full scan {scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "pending"}</p>
+      {scan.stalled && <p role="alert" className="text-block">Scan stalled. Check the operations monitor.</p>}
+      {scan.overdue && <p role="alert" className="text-block">No full scan completed in 24 hours.</p>}
+    </div> : <p>Awaiting the first automatic check.</p>}
     <form onSubmit={inspect} className="flex flex-wrap items-end gap-3">
       <label>Payment request ID<input className="input" maxLength={128} required disabled={busy}
         value={id} onChange={e=>{ setId(e.target.value); setReport(null); setError(""); }}/></label>

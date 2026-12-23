@@ -164,6 +164,7 @@ async def recover_outbox(stop):
 
 async def operations_loop(stop):
     from app.core.operations import detect, deliver_one
+    from app.core.finance_scan import scan
 
     def cycle():
         quota_ok = True
@@ -187,6 +188,11 @@ async def operations_loop(stop):
                 < integer("SENTINEL_PROVIDER_POLL_SECONDS", 15, maximum=300) + 150
             )
             detect(db, quota_ok, provider_worker_ok=provider_ok)
+            # A bad finance page must never starve the outbound alert queue.
+            try:
+                scan(db)
+            except Exception as exc:
+                logger.warning("Finance scan failed (%s)", type(exc).__name__)
             for _ in range(5):
                 if not deliver_one(db):
                     break

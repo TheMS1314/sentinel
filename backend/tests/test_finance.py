@@ -314,3 +314,113 @@ def test_capture_event_requires_dispatch_and_posts_once(account, monkeypatch):
         assert c.post(path, content=raw, headers=headers).json()["status"] == status
     assert report(c, pay)["balances"]["captured"] == 2929
     assert db.query(LedgerTransfer).filter_by(request_id=pay.request_id).count() == 2
+
+
+def test_overdue_statement_deduplicates_and_requires_human_resolution(
+    account, monkeypatch
+):
+    from app.core import finance_scan
+    from app.models.db import AlertDelivery
+
+    db, pay, c = account
+    capture(db, pay)
+    rid = pay.request_id
+    when = processing_time(db) - timedelta(days=2)
+    db.query(LedgerTransfer).filter_by(request_id=rid, kind="captured").update(
+        {"created_at": when}
+    )
+    db.commit()
+    cases = db.query(Incident).filter_by(entity_id=rid, kind="statement_overdue")
+    monkeypatch.setattr(
+        finance_scan,
+        "processing_time",
+        lambda _: when + timedelta(hours=24, seconds=-1),
+    )
+    finance_scan.scan(db)
+    assert not cases.count()
+    monkeypatch.setattr(
+        finance_scan, "processing_time", lambda _: when + timedelta(hours=24)
+    )
+
+    def run(_):
+        with SessionLocal() as replica:
+            finance_scan.scan(replica)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+    case = cases.one()
+    assert case.condition_active
+    assert db.query(AlertDelivery).filter_by(incident_id=case.incident_id).count() == 1
+    path = "/ops/incidents/" + case.incident_id
+    action = dict(
+        expected_version=case.version, state="resolved", reason="Evidence verified"
+    )
+    assert c.post(path, json=action).status_code == 409
+    assert c.post(API + "/statements", json=line(pay)).json()["status"] == "matched"
+    finance_scan.scan(db)
+    db.refresh(case)
+    assert case.state == "open" and not case.condition_active
+    assert c.post(path, json=action).status_code == 200
+    assert report(c, pay)["balances"]["captured"] == 2929
+
+
+def test_scan_rolls_back_alert_and_progress_together(account, monkeypatch):
+    from app.core import finance_scan
+    from app.models.db import FinanceScan
+
+    db, pay, c = account
+    rid = pay.request_id
+    db.query(FinanceScan).delete()
+    db.query(LedgerTransfer).filter_by(request_id=rid).delete()
+    db.commit()
+    original = finance_scan.open_incident
+
+    def fail(*args):
+        original(*args)
+        raise RuntimeError("interrupted page")
+
+    with monkeypatch.context() as m:
+        m.setattr(finance_scan, "open_incident", fail)
+        with pytest.raises(RuntimeError, match="interrupted page"):
+            finance_scan.scan(db)
+    assert finance_scan.status(db) is None
+    cases = db.query(Incident).filter_by(entity_id=rid, kind="ledger_integrity")
+    assert not cases.count()
+    finance_scan.scan(db)
+    assert cases.one().severity == "critical"
+    summary = c.get("/ops/summary").json()["finance_scan"]
+    assert summary["flagged"] >= 1 and not summary["in_progress"]
+    assert rid not in json.dumps(summary)
+    assert report(c, pay)["issues"] == ["ledger_mismatch"]
+
+
+def test_scan_resumes_across_sessions_and_bounds_each_pass(account, monkeypatch):
+    from app.core import finance_scan
+    from app.models.db import FinanceScan
+
+    db, pay, c = account
+    for _ in range(3):
+        pending(db, make_policy(db))
+    db.query(FinanceScan).delete()
+    db.commit()
+    ids = [
+        r[0]
+        for r in db.query(PaymentRecord.request_id).order_by(PaymentRecord.request_id)
+    ]
+    monkeypatch.setattr(finance_scan, "PAGE_SIZE", len(ids) - 1)
+    finance_scan.scan(db)
+    checkpoint = db.get(FinanceScan, 1)
+    assert checkpoint.after_id == ids[-2] and checkpoint.through_id == ids[-1]
+    assert checkpoint.checked == len(ids) - 1
+    with SessionLocal() as worker:
+        finance_scan.scan(worker)
+    db.expire_all()
+    result = finance_scan.status(db)
+    assert result["completed_at"] and not result["in_progress"]
+    assert result["checked"] == len(ids)
+    future = processing_time(db) + timedelta(hours=25)
+    monkeypatch.setattr(finance_scan, "processing_time", lambda _: future)
+    late = finance_scan.status(db)
+    assert late["stalled"] and late["overdue"]
+    finance_scan.scan(db)
+    assert finance_scan.status(db)["in_progress"]

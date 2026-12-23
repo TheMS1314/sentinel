@@ -123,6 +123,7 @@ def test_creates_fresh_schema(migration_database):
         "intelligence_assessments",
         "dispatch_guard",
         "dispatch_claims",
+        "finance_scan",
         "risk_control_events",
     }.issubset(sa.inspect(engine).get_table_names())
     upgrade(url)

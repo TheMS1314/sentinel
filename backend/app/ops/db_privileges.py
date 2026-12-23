@@ -18,6 +18,7 @@ IMMUTABLE = (
     "provider_evidence",
 )
 MUTABLE = (
+    "finance_scan",
     "merchant_risk_profiles",
     "threat_indicators",
     "dispatch_guard",
@@ -185,6 +186,9 @@ def validate(db):
         SELECT has_table_privilege(current_user,'public.ledger_transfers','SELECT')
            AND has_table_privilege(current_user,'public.settlement_lines','SELECT')
            AND has_table_privilege(current_user,'public.settlement_lines','INSERT')
+           AND has_table_privilege(current_user,'public.finance_scan','SELECT')
+           AND has_table_privilege(current_user,'public.finance_scan','INSERT')
+           AND has_table_privilege(current_user,'public.finance_scan','UPDATE')
         """)
     ).scalar_one():
         raise RuntimeError("Runtime finance grants missing. Reapply database grants")
@@ -257,6 +261,7 @@ if __name__ == "__main__":
 def validate_tenant_reads(db):
     """Check that row security actually applies to the deployed runtime role."""
     protected = {
+        "finance_scan",
         "ledger_transfers",
         "settlement_lines",
         "approval_deliveries",

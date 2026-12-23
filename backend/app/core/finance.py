@@ -1,0 +1,112 @@
+"""Read one consistent ledger snapshot for both interactive and scheduled checks."""
+
+from sqlalchemy import func, case
+from app.models.db import (
+    LedgerTransfer as Entry,
+    PaymentRecord as Payment,
+    SettlementLine as Line,
+    TransactionRecord,
+)
+
+ACCOUNTS = ("available", "reserved", "captured", "mock", "refunded")
+
+
+def posting(account):
+    return func.coalesce(
+        func.sum(
+            case(
+                (Entry.debit == account, Entry.amount_paise),
+                (Entry.credit == account, -Entry.amount_paise),
+                else_=0,
+            )
+        ),
+        0,
+    )
+
+
+def positions(db, ids):
+    # Aggregate independently so joining statement lines never multiplies transfers.
+    journal = (
+        db.query(
+            Entry.request_id,
+            *(posting(a).label(a) for a in ACCOUNTS),
+            func.min(case((Entry.debit == "captured", Entry.created_at))).label(
+                "captured_at"
+            ),
+        )
+        .filter(Entry.request_id.in_(ids))
+        .group_by(Entry.request_id)
+        .subquery()
+    )
+    lines = (
+        db.query(
+            Line.request_id,
+            func.max(Line.refunded_paise).label("refund"),
+            func.count(Line.line_id).label("matched"),
+        )
+        .filter(Line.request_id.in_(ids), Line.status == "matched")
+        .group_by(Line.request_id)
+        .subquery()
+    )
+    rows = (
+        db.query(
+            Payment.request_id,
+            Payment.state,
+            Payment.amount_paise,
+            Payment.order_id,
+            TransactionRecord.amount,
+            lines.c.refund,
+            lines.c.matched,
+            journal.c.captured_at,
+            *(journal.c[a] for a in ACCOUNTS),
+        )
+        .outerjoin(
+            TransactionRecord, TransactionRecord.request_id == Payment.request_id
+        )
+        .outerjoin(journal, journal.c.request_id == Payment.request_id)
+        .outerjoin(lines, lines.c.request_id == Payment.request_id)
+        .filter(Payment.request_id.in_(ids))
+        .order_by(Payment.request_id)
+    )
+    for row in rows:
+        yield _report(row), row.captured_at
+
+
+def reconcile(db, payment):
+    return next(positions(db, [payment.request_id]))[0]
+
+
+def _report(payment):
+    balances = {a: int(getattr(payment, a) or 0) for a in ACCOUNTS}
+    refund, matched = payment.refund or 0, payment.matched or 0
+    tx = payment.amount
+    expected = dict.fromkeys(ACCOUNTS, 0)
+    state = payment.state
+    amount = payment.amount_paise
+    if state in ("pending", "unknown", "processing", "created"):
+        expected["reserved"] = amount
+    elif state == "captured":
+        expected["captured"] = amount - refund
+        expected["refunded"] = refund
+    elif state == "mock":
+        expected["mock"] = amount
+    expected["available"] = -sum(expected.values())
+    issues = []
+    if tx is None or tx * 100 != amount:
+        issues.append("transaction_amount_mismatch")
+    if expected != balances or (matched and state != "captured") or refund > amount:
+        issues.append("ledger_mismatch")
+    if state == "unknown":
+        issues.append("provider_lookup_required")
+    if state == "captured" and not matched:
+        issues.append("statement_missing")
+    return dict(
+        request_id=payment.request_id,
+        order_id=payment.order_id,
+        state=state,
+        currency="INR",
+        gross_paise=amount,
+        balances=balances,
+        issues=issues,
+        matched_lines=matched,
+    )
