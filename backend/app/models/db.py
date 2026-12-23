@@ -510,3 +510,18 @@ class SettlementLine(Base):
 
 class LedgerTransfer(Base):
     __table__ = _journal
+
+
+class FinanceScan(Base):
+    """Shared checkpoint. No monetary authority or customer data beyond cursor IDs."""
+
+    __tablename__ = "finance_scan"
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    __table_args__ = (CheckConstraint("id = 1"),)
+    after_id = Column(String)
+    through_id = Column(String)
+    started_at = Column(DateTime, nullable=False)
+    checked_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime)
+    checked = Column(BigInteger, nullable=False)
+    flagged = Column(BigInteger, nullable=False)

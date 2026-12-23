@@ -3,7 +3,7 @@
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Response, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, case
+from app.core.finance import reconcile
 from sqlalchemy.orm import Session
 from app.core.auth import require_api_key, assert_current_principal, Principal
 from app.core.intelligence import processing_time, utc
@@ -16,7 +16,6 @@ from app.models.db import (
     PaymentRecord as Payment,
     LedgerTransfer as Entry,
     SettlementLine as Line,
-    TransactionRecord,
 )
 
 
@@ -53,72 +52,6 @@ def line_view(row):
         actor=row.actor,
         created_at=utc(row.created_at),
         currency="INR",
-    )
-
-
-def posting(account):
-    return func.coalesce(
-        func.sum(
-            case(
-                (Entry.debit == account, Entry.amount_paise),
-                (Entry.credit == account, -Entry.amount_paise),
-                else_=0,
-            )
-        ),
-        0,
-    )
-
-
-def reconcile(db, payment):
-    accounts = ["available", "reserved", "captured", "mock", "refunded"]
-    total = (
-        db.query(*(posting(a) for a in accounts))
-        .select_from(Entry)
-        .filter_by(request_id=payment.request_id)
-        .one()
-    )
-    balances = dict(zip(accounts, map(int, total)))
-    refund, matched = (
-        db.query(
-            func.coalesce(func.max(Line.refunded_paise), 0), func.count(Line.line_id)
-        )
-        .filter_by(request_id=payment.request_id, status="matched")
-        .one()
-    )
-    expected = dict.fromkeys(accounts, 0)
-    state = payment.state
-    amount = payment.amount_paise
-    if state in ("pending", "unknown", "processing", "created"):
-        expected["reserved"] = amount
-    elif state == "captured":
-        expected["captured"] = amount - refund
-        expected["refunded"] = refund
-    elif state == "mock":
-        expected["mock"] = amount
-    expected["available"] = -sum(expected.values())
-    tx = (
-        db.query(TransactionRecord.amount)
-        .filter_by(request_id=payment.request_id)
-        .scalar()
-    )
-    issues = []
-    if tx is None or tx * 100 != amount:
-        issues.append("transaction_amount_mismatch")
-    if expected != balances or (matched and state != "captured") or refund > amount:
-        issues.append("ledger_mismatch")
-    if state == "unknown":
-        issues.append("provider_lookup_required")
-    if state == "captured" and not matched:
-        issues.append("statement_missing")
-    return dict(
-        request_id=payment.request_id,
-        order_id=payment.order_id,
-        state=state,
-        currency="INR",
-        gross_paise=amount,
-        balances=balances,
-        issues=issues,
-        matched_lines=matched,
     )
 
 

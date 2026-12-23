@@ -21,13 +21,25 @@ def test_reclaim_orphaned_delivery():
             lambda p: calls.append(p["request_id"]) or {"value": p["value"]},
             redis_url=URL,
             queue_key="sentinel:test:" + uuid.uuid4().hex,
-            lease_ms=100,
         )
         # Simulate a dead consumer claiming work without acknowledging it.
         q._client.xgroup_create(q._queue_key, q._group, id="0", mkstream=True)
         jid = await q.enqueue({"value": 42})
-        q._client.xreadgroup(q._group, "dead-consumer", {q._queue_key: ">"}, count=1)
-        await asyncio.sleep(0.15)
+        rows = q._client.xreadgroup(
+            q._group, "dead-consumer", {q._queue_key: ">"}, count=1
+        )
+        mid = rows[0][1][0][0]
+        # Age only the orphan. A 100ms lease also expired live workers on busy
+        # CI hosts, turning a single-recovery test into repeated redelivery.
+        assert q._client.xclaim(
+            q._queue_key,
+            q._group,
+            "dead-consumer",
+            0,
+            [mid],
+            idle=q._lease_ms + 1,
+            justid=True,
+        ) == [mid]
         await q.start()
         try:
             for _ in range(100):

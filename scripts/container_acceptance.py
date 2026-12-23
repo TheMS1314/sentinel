@@ -560,6 +560,16 @@ check(
     "notification_check_delivery_confirmed",
     state == 200 and alert["state"] == "delivered" and bool(alert["delivered_at"]),
 )
+for _ in range(30):
+    code, summary = http("/api/ops/summary")
+    scan = summary.get("finance_scan") if code == 200 else None
+    if scan and scan["completed_at"] and scan["checked"] > 0:
+        break
+    time.sleep(1)
+check(
+    "automatic_finance_scan",
+    scan and scan["checked"] > 0 and scan["completed_at"] and not scan["stalled"],
+)
 check("protected_operational_metrics", http("/api/ops/metrics")[0] == 200)
 # The actual background worker persists a missing-credential result, never a
 # fabricated clean rating. Two replicas share one leased binding and schedule.

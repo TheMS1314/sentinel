@@ -43,10 +43,24 @@ Payment triggers post in the transaction that changes the payment. Processing, c
 - `GET /finance/journal` orders by ascending ID. Pass next_after as after.
 - `GET /finance/statements` orders by descending line ID. Pass next_before as before.
 
-Stop when the cursor is null. Pages are independent reads. For a consistent multi-page export quiesce writers first, since new IDs can appear behind the cursor. Missing statements are evaluated on inspection. This is an operator-driven comparison without a scheduled provider feed.
+Stop when the cursor is null. Pages are independent reads. For a consistent multi-page export quiesce writers first, since new IDs can appear behind the cursor. The scanner compares stored evidence. Administrators still supply the test order statements.
+
+## Automatic checks
+
+Each operations monitor cycle checks up to 200 payments in request ID order. Replicas share the monitor lock and a database checkpoint. Each page reads transaction amounts, payment states, matched statement totals and journal balances in one SQL snapshot. Checkpoint updates, incident changes and queued alerts commit together. A failed page retries from the last committed cursor. Delivery of already queued alerts continues if the scan fails.
+
+At the start of a pass the scanner saves the highest request ID. New requests outside that range or behind the cursor are picked up on a later pass. This is a rolling check across existing payment records. It does not search for deleted payments, fetch provider data, dispatch orders, change balances or restore spending capacity.
+
+- A **ledger_integrity** incident is critical. Freeze affected processing and compare the audit with original evidence before making corrections.
+- A **statement_overdue** incident is a warning. It opens when a captured payment has no matched line 24 hours after its first journal debit to captured. For migrated captures the clock starts at the opening entry. Check the test order, then submit the verified line. A rejected line does not satisfy the check.
+- Repeated scans of an active condition do not generate duplicate notifications. A later clean scan clears the condition for that payment. An administrator must still resolve the case with a reason. Unknown dispatches remain under the existing unknown-payment monitor.
+
+Refresh Operations or read the administrator-only `GET /ops/summary` field `finance_scan`. Null means no page has committed. The counts cover the current or most recently completed pass. Each affected payment counts once even if both checks fire. Last completion can refer to an earlier pass while the next one is running.
+
+Investigate a missing checkpoint after startup, a stalled monitor (no progress for three monitor intervals plus 60 seconds) or a full pass overdue by 24 hours. Check service logs, database grants, lock contention and scan capacity. The default 30-second interval allows at most 576,000 payments per day per continuously running replica before processing overhead. Measure actual completion times and adjust the monitor interval or capacity before exceeding a day. Detection latency includes time to revisit a payment. These indicators require refreshing Operations.
 
 ## Upgrade
 
-Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0013_ledger` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
+Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0014_finance_scan` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
 
-Use PostgreSQL with a trusted schema owner and a separate restricted runtime role. Verify startup checks, make a test reservation, cancel it and confirm both journal rows and zero balances. The runtime can read the journal and append statements. Database owners retain elevated privileges. Keep independent backups. SQLite is for local development. Roll back by stopping writers and restoring a reconciled backup with the corresponding application version, accounting for any activity since backup.
+Use PostgreSQL with a trusted schema owner and a separate restricted runtime role. Verify the first full scan completes in Operations, make a test reservation, cancel it and confirm both journal rows and zero balances. The runtime can read the journal and append statements. Database owners retain elevated privileges. Keep independent backups. SQLite is for local development. Roll back by stopping writers and restoring a reconciled backup with the corresponding application version, accounting for any activity since backup.

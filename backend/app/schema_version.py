@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0013_ledger"
+SCHEMA_REVISION = "0014_finance_scan"

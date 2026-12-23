@@ -26,3 +26,12 @@ it("shows reconciliation issues and discards the previous audit on ID changes",a
   fireEvent.click(screen.getByText("Inspect payment"));
   await screen.findByText("No payment reservation");
 });
+
+it("shows incomplete coverage and alerts when automatic checks stall",()=>{
+  const scan={in_progress:true, checked:200, flagged:3, checked_at:"2026-12-20T00:00:00Z",
+    completed_at:null, stalled:true, overdue:true};
+  render(<FinanceAudit scan={scan}/>);
+  expect(screen.getByText(/200 checked · 3 flagged/)).toBeTruthy();
+  expect(screen.getByText(/Last full scan pending/)).toBeTruthy();
+  expect(screen.getAllByRole("alert")).toHaveLength(2);
+});
