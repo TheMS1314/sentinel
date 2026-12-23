@@ -149,7 +149,7 @@ def update_incident(
         if (
             body.state == "resolved"
             and row.condition_active
-            and row.kind not in ("failed_job", "manual_review")
+            and row.kind not in ("failed_job", "manual_review", "settlement_mismatch")
         ):
             raise HTTPException(409, "The underlying condition is still active")
         if body.assigned_to:

@@ -5,6 +5,7 @@ from psycopg2 import sql
 from sqlalchemy import text
 
 IMMUTABLE = (
+    "settlement_lines",
     "organizations",
     "budget_plans",
     "teams",
@@ -119,6 +120,11 @@ def provision(engine, role, password):
                         sql.Identifier(role),
                     )
                 )
+            cursor.execute(
+                sql.SQL("GRANT SELECT ON public.ledger_transfers TO {}").format(
+                    sql.Identifier(role)
+                )
+            )
             for table in TABLES:
                 cursor.execute(
                     sql.SQL("GRANT SELECT, INSERT ON TABLE public.{} TO {}").format(
@@ -167,6 +173,30 @@ def validate(db):
     """Reject owner/superuser, schema creation and dangerous historical writes."""
     if db.bind.dialect.name != "postgresql":
         raise RuntimeError("Restricted runtime authority requires PostgreSQL")
+    if db.execute(
+        text(
+            """SELECT has_table_privilege(current_user,'public.ledger_transfers','DELETE,TRUNCATE,TRIGGER')
+                OR has_any_column_privilege(current_user,'public.ledger_transfers','INSERT,UPDATE')"""
+        )
+    ).scalar_one():
+        raise RuntimeError("Runtime cannot directly write the journal")
+    if not db.execute(
+        text("""
+        SELECT has_table_privilege(current_user,'public.ledger_transfers','SELECT')
+           AND has_table_privilege(current_user,'public.settlement_lines','SELECT')
+           AND has_table_privilege(current_user,'public.settlement_lines','INSERT')
+        """)
+    ).scalar_one():
+        raise RuntimeError("Runtime finance grants missing. Reapply database grants")
+    triggers = db.execute(
+        text("""
+        SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A') AND
+        ((tgrelid='public.payments'::regclass AND tgname IN ('ledger_reserve','ledger_transition'))
+        OR (tgrelid='public.settlement_lines'::regclass AND tgname='ledger_refund'))
+        """)
+    ).scalar_one()
+    if triggers != 3:
+        raise RuntimeError("Missing or disabled ledger trigger")
     elevated = db.execute(
         text(
             "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls FROM pg_roles WHERE rolname=current_user"
@@ -227,6 +257,8 @@ if __name__ == "__main__":
 def validate_tenant_reads(db):
     """Check that row security actually applies to the deployed runtime role."""
     protected = {
+        "ledger_transfers",
+        "settlement_lines",
         "approval_deliveries",
         "teams",
         "organizations",

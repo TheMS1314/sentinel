@@ -314,6 +314,16 @@ check(
     )[1]["status"]
     == "cancelled",
 )
+status, ledger = http("/api/finance/journal?request_id=" + paused["request_id"])
+check(
+    "ledger_release",
+    status == 200 and [r["kind"] for r in ledger["items"]] == ["pending", "cancelled"],
+)
+status, position = http("/api/finance/payments/" + paused["request_id"])
+check(
+    "ledger_reconciled",
+    status == 200 and not position["issues"] and not any(position["balances"].values()),
+)
 body.update(
     expected_version=body["expected_version"] + 1, frozen=False, reason="CI resume"
 )

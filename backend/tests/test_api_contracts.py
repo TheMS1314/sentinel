@@ -45,16 +45,20 @@ HEADERS = {"X-API-Key": "test-key-contracts"}
 @pytest.fixture(autouse=True)
 def clean_db():
     Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
+    from app.core.intelligence import GUARD_LOCK
+    from app.core.locking import agent_transaction
+    from app.models.db import LedgerTransfer, SettlementLine
+
+    # The module-scoped outbox may claim a pending row during fixture cleanup.
+    # Serialize with dispatch before deleting payments and their policies.
+    with SessionLocal() as db, agent_transaction(db, GUARD_LOCK):
+        db.query(SettlementLine).delete()
+        db.query(LedgerTransfer).delete()
         db.query(ReviewEvent).delete()
         db.query(PaymentRecord).delete()
         db.query(DecisionRecord).delete()
         db.query(TransactionRecord).delete()
         db.query(PolicyRecord).delete()
-        db.commit()
-    finally:
-        db.close()
     yield
 
 

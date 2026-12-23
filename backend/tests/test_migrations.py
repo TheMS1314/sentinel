@@ -94,6 +94,9 @@ def test_adopts_legacy_history_without_executing_payments(migration_database):
         assert (
             conn.execute(sa.text("SELECT COUNT(*) FROM transactions")).scalar_one() == 1
         )
+        assert conn.exec_driver_sql(
+            "SELECT kind,debit,credit,amount_paise FROM ledger_transfers"
+        ).one() == ("opening", "reserved", "available", 2929)
         assert not conn.execute(sa.text("SELECT active FROM policies")).scalar_one()
     assert "policy_snapshot" in {
         c["name"] for c in sa.inspect(engine).get_columns("decisions")
@@ -285,6 +288,12 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     info={"reader": Principal(key, "owner", "orgteam:" + key)},
                 ) as scoped:
                     scoped.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                    assert (
+                        scoped.execute(
+                            sa.text("SELECT count(*) FROM ledger_transfers")
+                        ).scalar_one()
+                        == 0
+                    )
                     for model, field in [
                         (Organization, "organization_id"),
                         (Team, "organization_id"),

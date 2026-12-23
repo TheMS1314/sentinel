@@ -1243,6 +1243,15 @@ def reconcile_payment(
             .with_for_update()
             .one()
         )
+        if payment.state not in ("created", "unknown", "processing", "captured"):
+            raise HTTPException(409, "Only dispatched orders can be reconciled")
+        if result.get("order_id") != body.order_id or result.get("status") not in (
+            "created",
+            "captured",
+        ):
+            raise HTTPException(
+                409, "Provider reconciliation did not confirm this order"
+            )
         if payment.order_id and payment.order_id != result["order_id"]:
             raise HTTPException(409, "Payment is already bound to another order")
         if payment.state == "captured" and result["status"] != "captured":
@@ -1390,6 +1399,8 @@ def record_provider_event(raw, signature, event_id):
         )
         if (
             not payment
+            or payment.state
+            not in ("created", "unknown", "processing", "captured", "mock")
             or entity.get("amount") != payment.amount_paise
             or entity.get("currency") != "INR"
         ):
@@ -1430,6 +1441,9 @@ from app.api.merchants import router as merchant_router
 app.include_router(merchant_router)
 from app.api.operations import router as operations_router
 
+from app.api.finance import router as finance_router
+
+app.include_router(finance_router)
 app.include_router(operations_router)
 from app.api.approval_events import router as approval_events_router
 

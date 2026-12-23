@@ -32,6 +32,10 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
         for statement in (
             "CREATE TABLE public.forbidden_runtime_table(id INT)",
             "DELETE FROM public.transactions WHERE false",
+            "INSERT INTO ledger_transfers DEFAULT VALUES",
+            "UPDATE ledger_transfers SET amount_paise=0 WHERE false",
+            "DELETE FROM ledger_transfers WHERE false",
+            "UPDATE settlement_lines SET refund_delta=1 WHERE false",
             "UPDATE public.approval_deliveries SET payload='{}' WHERE false",
             "DELETE FROM public.approval_deliveries WHERE false",
             "TRUNCATE public.risk_control_events",
@@ -50,6 +54,13 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
             )
             c.exec_driver_sql("DELETE FROM public.evaluation_jobs WHERE false")
             c.exec_driver_sql("SELECT * FROM public.service_credentials LIMIT 1")
+        with engine.begin() as c:
+            c.exec_driver_sql(
+                f'GRANT UPDATE(amount_paise) ON ledger_transfers TO "{role}"'
+            )
+        with Session(runtime) as db:
+            with pytest.raises(RuntimeError, match="directly write the journal"):
+                validate(db)
     finally:
         if runtime is not None:
             runtime.dispose()
