@@ -47,11 +47,12 @@ def clean_db():
     Base.metadata.create_all(bind=engine)
     from app.core.intelligence import GUARD_LOCK
     from app.core.locking import agent_transaction
-    from app.models.db import LedgerTransfer, SettlementLine
+    from app.models.db import LedgerTransfer, SettlementLine, DeliveryReceipt
 
     # The module-scoped outbox may claim a pending row during fixture cleanup.
     # Serialize with dispatch before deleting payments and their policies.
     with SessionLocal() as db, agent_transaction(db, GUARD_LOCK):
+        db.query(DeliveryReceipt).delete()
         db.query(SettlementLine).delete()
         db.query(LedgerTransfer).delete()
         db.query(ReviewEvent).delete()

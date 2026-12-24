@@ -5,6 +5,7 @@ from psycopg2 import sql
 from sqlalchemy import text
 
 IMMUTABLE = (
+    "delivery_receipts",
     "settlement_lines",
     "organizations",
     "budget_plans",
@@ -186,6 +187,8 @@ def validate(db):
         SELECT has_table_privilege(current_user,'public.ledger_transfers','SELECT')
            AND has_table_privilege(current_user,'public.settlement_lines','SELECT')
            AND has_table_privilege(current_user,'public.settlement_lines','INSERT')
+           AND has_table_privilege(current_user,'public.delivery_receipts','SELECT')
+           AND has_table_privilege(current_user,'public.delivery_receipts','INSERT')
            AND has_table_privilege(current_user,'public.finance_scan','SELECT')
            AND has_table_privilege(current_user,'public.finance_scan','INSERT')
            AND has_table_privilege(current_user,'public.finance_scan','UPDATE')
@@ -263,6 +266,7 @@ def validate_tenant_reads(db):
     protected = {
         "finance_scan",
         "ledger_transfers",
+        "delivery_receipts",
         "settlement_lines",
         "approval_deliveries",
         "teams",

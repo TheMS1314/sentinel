@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0014_finance_scan"
+SCHEMA_REVISION = "0015_delivery_receipts"

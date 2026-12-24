@@ -124,6 +124,7 @@ def test_creates_fresh_schema(migration_database):
         "dispatch_guard",
         "dispatch_claims",
         "finance_scan",
+        "delivery_receipts",
         "risk_control_events",
     }.issubset(sa.inspect(engine).get_table_names())
     upgrade(url)
