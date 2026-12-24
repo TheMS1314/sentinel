@@ -35,6 +35,8 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
             "INSERT INTO ledger_transfers DEFAULT VALUES",
             "UPDATE ledger_transfers SET amount_paise=0 WHERE false",
             "DELETE FROM ledger_transfers WHERE false",
+            "UPDATE delivery_receipts SET actor='other' WHERE false",
+            "DELETE FROM delivery_receipts WHERE false",
             "UPDATE settlement_lines SET refund_delta=1 WHERE false",
             "UPDATE public.approval_deliveries SET payload='{}' WHERE false",
             "DELETE FROM public.approval_deliveries WHERE false",

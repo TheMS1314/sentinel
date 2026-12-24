@@ -11,7 +11,12 @@ from app.models.db import FinanceScan, PaymentRecord, Incident
 
 PAGE_SIZE = 200
 GRACE = timedelta(hours=24)
-KINDS = ("ledger_integrity", "statement_overdue")
+KINDS = (
+    "ledger_integrity",
+    "statement_overdue",
+    "delivery_overdue",
+    "receipt_mismatch",
+)
 
 
 def status(db):
@@ -94,6 +99,20 @@ def _inspect(db, ids, now):
             findings["statement_overdue"] = (
                 "warning",
                 "Capture has no matched statement after 24 hours. Check test order evidence.",
+            )
+        if report["fulfillment"] == "mismatch":
+            findings["receipt_mismatch"] = (
+                "critical",
+                "Receipt does not match the recorded payment. Inspect delivery evidence.",
+            )
+        elif (
+            report["fulfillment"] in {"awaiting_receipt", "merchant_unbound"}
+            and captured_at
+            and utc(captured_at) <= now - GRACE
+        ):
+            findings["delivery_overdue"] = (
+                "warning",
+                "No matched delivery receipt after 24 hours. Investigate fulfillment without reordering.",
             )
         if findings:
             flagged += 1

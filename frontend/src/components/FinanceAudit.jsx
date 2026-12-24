@@ -54,6 +54,9 @@ export default function FinanceAudit({scan}) {
           </div>)}
       </div>
       {position.issues.map(issue=><p className="text-hold" key={issue}>{issue.replaceAll("_"," ")}</p>)}
+      <h4>Delivery evidence</h4>
+      <p>{(position.fulfillment || "unknown").replaceAll("_"," ")}</p>
+      {report.receipt && <ReceiptEvidence key={report.receipt.receipt_id} receipt={report.receipt}/>}
       <h4>Journal entries</h4>
       <ol>{report.transfers.map(t=><li className="break-words" key={t.id}>
         #{t.id} · {t.kind} · Debit {t.debit} · Credit {t.credit} · {money(t.amount_paise)}
@@ -66,4 +69,41 @@ export default function FinanceAudit({scan}) {
       <button className="text-accent" onClick={()=>download(report)}>Download audit JSON</button>
     </>}
   </section>;
+}
+
+function ReceiptEvidence({receipt}) {
+  const [message,setMessage] = useState("");
+  const [busy,setBusy] = useState(false);
+
+  async function compare(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!file.size || file.size > 10*1024*1024) {
+      setMessage("Choose a nonempty file up to 10 MiB.");
+      return;
+    }
+    setBusy(true);
+    setMessage("Checking receipt…");
+    try {
+      const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      const hex = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+      setMessage(hex===receipt.evidence_sha256 ? "File matches the recorded fingerprint." : "File mismatch. Review the original evidence.");
+    } catch {
+      setMessage("Unable to check this file. Use a secure browser connection and readable file.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="space-y-2 break-words">
+    <p>Receipt {receipt.receipt_id} · Merchant {receipt.merchant_id}</p>
+    <p>Attested by {receipt.actor} · {new Date(receipt.created_at).toLocaleString()}</p>
+    <p className="font-mono break-all">SHA-256 {receipt.evidence_sha256}</p>
+    <label>Compare receipt file locally
+      <input type="file" className="block max-w-full" disabled={busy} onChange={compare}/>
+    </label>
+    <p>Files stay in your browser. A match confirms file identity only.</p>
+    {message && <p role="status">{message}</p>}
+  </div>;
 }

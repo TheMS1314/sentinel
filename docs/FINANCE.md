@@ -61,6 +61,33 @@ Investigate a missing checkpoint after startup, a stalled monitor (no progress f
 
 ## Upgrade
 
-Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0014_finance_scan` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
+Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0015_delivery_receipts` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
 
 Use PostgreSQL with a trusted schema owner and a separate restricted runtime role. Verify the first full scan completes in Operations, make a test reservation, cancel it and confirm both journal rows and zero balances. The runtime can read the journal and append statements. Database owners retain elevated privileges. Keep independent backups. SQLite is for local development. Roll back by stopping writers and restoring a reconciled backup with the corresponding application version, accounting for any activity since backup.
+
+## Delivery evidence for test purchases
+
+Capture and fulfillment are separate facts. A captured order with a registered merchant starts as `awaiting_receipt`. Review the supplier record and independently confirm the complete goods or credits arrived for the intended recipient. Compare merchant, order and original gross INR amount with the purchase. For partial, disputed or uncertain delivery, leave the receipt unrecorded and open a manual Operations case. Never purchase again to clear a missing receipt.
+
+Keep the original document in approved storage under the organization's retention policy. Assign a globally unique pseudonymous receipt ID and compute the lowercase SHA-256 digest of the original bytes. An administrator can submit the following shape to `POST /finance/receipts`. Replace every example value with verified data.
+
+```json
+{
+  "receipt_id": "supplier1_receipt42",
+  "request_id": "req1",
+  "order_id": "order_Abc",
+  "merchant_id": "mid_123",
+  "currency": "INR",
+  "gross_paise": 2929,
+  "outcome": "delivered",
+  "evidence_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+The service records the authenticated actor and server time. Exact retries return the original record. A conflicting receipt, reused evidence, inconsistent journal, mismatched binding or fully refunded purchase without a prior attestation returns HTTP 409. The runtime cannot edit or delete receipts. Escalate recording mistakes for controlled correction. Receipts never change payment state, issue refunds, restore budget or satisfy statement requirements.
+
+The payment position includes `fulfillment`. The audit export includes the receipt metadata. In Operations, inspect the request and select an original file up to 10 MiB to compare its fingerprint locally. Matching bytes do not establish authenticity or physical delivery. This workflow relies on administrator attestation and does not contact a supplier.
+
+- After 24 hours from the capture or opening entry, the next scan flags missing evidence as `delivery_overdue`. This includes legacy `merchant_unbound` captures, which require manual investigation. A name alone cannot establish merchant identity.
+- A full matched refund with a consistent ledger removes the outstanding receipt requirement. A later refund preserves previously attested history. A partial refund alone leaves delivery outstanding.
+- A receipt that disagrees with the stored order, merchant, gross amount or capture state raises a critical `receipt_mismatch`. Inspect the audit before resolving. As with other monitored cases, clearance of a condition still requires human case resolution.

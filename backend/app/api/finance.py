@@ -13,6 +13,8 @@ from app.core.rate_limit import enforce_rate_limit
 from app.core.schemas import ID
 from app.models.db import (
     get_session,
+    DeliveryReceipt,
+    TransactionRecord,
     PaymentRecord as Payment,
     LedgerTransfer as Entry,
     SettlementLine as Line,
@@ -199,6 +201,102 @@ def audit(
             schema="sentinel.audit.v1",
             as_of=utc(processing_time(db)),
             position=reconcile(db, p),
+            receipt=receipt_view(db.get(DeliveryReceipt, request_id)),
             transfers=entries["items"],
             statements=records["items"],
         )
+
+
+class Receipt(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    receipt_id: ID
+    request_id: ID
+    order_id: str = Field(pattern=r"^order_[A-Za-z0-9]{1,122}$")
+    merchant_id: ID
+    currency: Literal["INR"]
+    gross_paise: int = Field(gt=0, le=100_000_000_000)
+    evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    outcome: Literal["delivered"]
+
+
+def receipt_view(row):
+    if row is None:
+        return None
+    return dict(
+        receipt_id=row.receipt_id,
+        request_id=row.request_id,
+        order_id=row.order_id,
+        merchant_id=row.merchant_id,
+        gross_paise=row.gross_paise,
+        currency="INR",
+        evidence_sha256=row.evidence_sha256,
+        outcome="delivered",
+        actor=row.actor,
+        created_at=utc(row.created_at),
+    )
+
+
+@router.post("/receipts")
+def attest_delivery(
+    body: Receipt,
+    principal: Principal = Depends(admin),
+    db: Session = Depends(get_session),
+):
+    """Record operator-checked evidence. Never dispatch, refund or adjust budgets."""
+    with agent_transaction(db, MONITOR_LOCK):
+        assert_current_principal(principal, db)
+        fields = body.model_dump(exclude={"currency", "outcome"})
+        previous = db.get(DeliveryReceipt, body.request_id)
+        if previous:
+            if any(getattr(previous, k) != v for k, v in fields.items()):
+                raise HTTPException(
+                    409, "A different receipt already exists for this payment"
+                )
+            return receipt_view(previous)
+        p = (
+            db.query(Payment)
+            .filter_by(request_id=body.request_id)
+            .with_for_update()
+            .first()
+        )
+        if not p:
+            raise HTTPException(404, "No payment reservation")
+        merchant = (
+            db.query(TransactionRecord.merchant_id)
+            .filter_by(request_id=body.request_id)
+            .scalar()
+        )
+        if (
+            p.state != "captured"
+            or p.order_id != body.order_id
+            or p.amount_paise != body.gross_paise
+            or merchant != body.merchant_id
+        ):
+            raise HTTPException(
+                409, "Receipt does not match a captured payment and registered merchant"
+            )
+        position = reconcile(db, p)
+        if position["fulfillment"] != "awaiting_receipt" or set(position["issues"]) - {
+            "statement_missing"
+        }:
+            raise HTTPException(
+                409, "Review the payment position before recording delivery"
+            )
+        if (
+            db.query(DeliveryReceipt)
+            .filter(
+                (DeliveryReceipt.receipt_id == body.receipt_id)
+                | (DeliveryReceipt.evidence_sha256 == body.evidence_sha256)
+                | (DeliveryReceipt.order_id == body.order_id)
+            )
+            .first()
+        ):
+            raise HTTPException(
+                409, "Receipt or evidence already bound to another payment"
+            )
+        row = DeliveryReceipt(
+            **fields, actor=principal.subject, created_at=processing_time(db)
+        )
+        db.add(row)
+        db.flush()
+        return receipt_view(row)

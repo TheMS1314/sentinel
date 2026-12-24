@@ -6,6 +6,7 @@ from app.models.db import (
     PaymentRecord as Payment,
     SettlementLine as Line,
     TransactionRecord,
+    DeliveryReceipt,
 )
 
 ACCOUNTS = ("available", "reserved", "captured", "mock", "refunded")
@@ -55,14 +56,21 @@ def positions(db, ids):
             Payment.amount_paise,
             Payment.order_id,
             TransactionRecord.amount,
+            TransactionRecord.merchant_id,
+            DeliveryReceipt.receipt_id,
+            DeliveryReceipt.order_id.label("receipt_order"),
+            DeliveryReceipt.merchant_id.label("receipt_merchant"),
+            DeliveryReceipt.gross_paise.label("receipt_gross"),
             lines.c.refund,
             lines.c.matched,
             journal.c.captured_at,
             *(journal.c[a] for a in ACCOUNTS),
         )
         .outerjoin(
-            TransactionRecord, TransactionRecord.request_id == Payment.request_id
+            TransactionRecord,
+            TransactionRecord.request_id == Payment.request_id,
         )
+        .outerjoin(DeliveryReceipt, DeliveryReceipt.request_id == Payment.request_id)
         .outerjoin(journal, journal.c.request_id == Payment.request_id)
         .outerjoin(lines, lines.c.request_id == Payment.request_id)
         .filter(Payment.request_id.in_(ids))
@@ -100,7 +108,27 @@ def _report(payment):
         issues.append("provider_lookup_required")
     if state == "captured" and not matched:
         issues.append("statement_missing")
+    fulfillment = "not_applicable"
+    if payment.receipt_id is not None:
+        fulfillment = (
+            "attested"
+            if (
+                state == "captured"
+                and payment.order_id == payment.receipt_order
+                and payment.merchant_id == payment.receipt_merchant
+                and amount == payment.receipt_gross
+            )
+            else "mismatch"
+        )
+    elif state == "captured":
+        if refund == amount and not (set(issues) - {"statement_missing"}):
+            fulfillment = "fully_refunded"
+        else:
+            fulfillment = (
+                "awaiting_receipt" if payment.merchant_id else "merchant_unbound"
+            )
     return dict(
+        fulfillment=fulfillment,
         request_id=payment.request_id,
         order_id=payment.order_id,
         state=state,

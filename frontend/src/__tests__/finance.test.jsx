@@ -35,3 +35,29 @@ it("shows incomplete coverage and alerts when automatic checks stall",()=>{
   expect(screen.getByText(/Last full scan pending/)).toBeTruthy();
   expect(screen.getAllByRole("alert")).toHaveLength(2);
 });
+
+it("compares receipt evidence locally and makes no further API request",async()=>{
+  const digest=vi.fn().mockResolvedValueOnce(new Uint8Array(32).fill(1)).mockResolvedValueOnce(new Uint8Array(32));
+  vi.stubGlobal("crypto",{subtle:{digest}});
+  try {
+    api.financeAudit.mockResolvedValueOnce({
+      position:{request_id:"req2",state:"captured",fulfillment:"attested",gross_paise:100,
+        balances:{reserved:0,captured:100,mock:0,refunded:0},issues:[]},
+      receipt:{receipt_id:"receipt2",actor:"admin",merchant_id:"shop",evidence_sha256:"01".repeat(32)},
+      transfers:[],statements:[]
+    });
+    render(<FinanceAudit/>);
+    fireEvent.change(screen.getByLabelText("Payment request ID"),{target:{value:"req2"}});
+    fireEvent.click(screen.getByText("Inspect payment"));
+    const file=await screen.findByLabelText("Compare receipt file locally");
+    const choose=size=>fireEvent.change(file,{target:{files:[{size,arrayBuffer:async()=>new ArrayBuffer(1)}]}});
+    choose(1);
+    await screen.findByText(/File matches/);
+    choose(1);
+    await screen.findByText(/File mismatch/);
+    choose(0);
+    await screen.findByText(/Choose a nonempty/);
+    expect(digest).toHaveBeenCalledTimes(2);
+    expect(api.financeAudit).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllGlobals(); }
+});

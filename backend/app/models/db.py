@@ -525,3 +525,22 @@ class FinanceScan(Base):
     completed_at = Column(DateTime)
     checked = Column(BigInteger, nullable=False)
     flagged = Column(BigInteger, nullable=False)
+
+
+class DeliveryReceipt(Base):
+    """An administrator's attestation of complete delivery for a test order."""
+
+    __tablename__ = "delivery_receipts"
+    request_id = Column(String, ForeignKey("payments.request_id"), primary_key=True)
+    receipt_id = Column(String, unique=True, nullable=False)
+    order_id = Column(String, unique=True, nullable=False)
+    merchant_id = Column(String, nullable=False)
+    gross_paise = Column(BigInteger, nullable=False)
+    evidence_sha256 = Column(String, unique=True, nullable=False)
+    actor = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    __table_args__ = (
+        CheckConstraint(
+            "gross_paise > 0 AND length(merchant_id)>0 AND length(evidence_sha256)=64"
+        ),
+    )

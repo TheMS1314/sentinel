@@ -235,6 +235,7 @@ def test_scope_and_validation(account, monkeypatch):
     ]:
         assert other.get(API + path).status_code == 403
     assert other.post(API + "/statements", json=line(pay)).status_code == 403
+    assert other.post(API + "/receipts", json=delivery(db, pay)).status_code == 403
 
 
 def test_export_snapshot_and_database_guard(account):
@@ -424,3 +425,134 @@ def test_scan_resumes_across_sessions_and_bounds_each_pass(account, monkeypatch)
     assert late["stalled"] and late["overdue"]
     finance_scan.scan(db)
     assert finance_scan.status(db)["in_progress"]
+
+
+def delivery(db, pay):
+    from app.models.db import TransactionRecord
+    from hashlib import sha256
+
+    tx = db.query(TransactionRecord).filter_by(request_id=pay.request_id).one()
+    tx.merchant_id = "mid_" + uid()
+    capture(db, pay)
+    return dict(
+        receipt_id=uid(),
+        request_id=pay.request_id,
+        merchant_id=tx.merchant_id,
+        order_id=pay.order_id,
+        currency="INR",
+        gross_paise=2929,
+        outcome="delivered",
+        evidence_sha256=sha256(uid().encode()).hexdigest(),
+    )
+
+
+def test_receipt_is_independent_and_clears_only_delivery(account):
+    from app.models.db import FinanceScan
+    from app.core.finance_scan import scan
+
+    db, pay, c = account
+    db.query(FinanceScan).delete()
+    body = delivery(db, pay)
+    rid = pay.request_id
+    db.query(LedgerTransfer).filter_by(request_id=rid, kind="captured").update(
+        {"created_at": processing_time(db) - timedelta(days=2)}
+    )
+    db.commit()
+    scan(db)
+    cases = db.query(Incident).filter_by(entity_id=rid, condition_active=True)
+    assert {r.kind for r in cases} == {"delivery_overdue", "statement_overdue"}
+    before = report(c, pay)
+    assert before["fulfillment"] == "awaiting_receipt"
+    response = c.post(API + "/receipts", json=body)
+    assert (
+        response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    )
+    assert c.post(API + "/receipts", json=body).json() == response.json()
+    assert (
+        c.post(API + "/receipts", json=body | dict(receipt_id=uid())).status_code == 409
+    )
+    scan(db)
+    assert {r.kind for r in cases} == {"statement_overdue"}
+    audit = c.get(API + "/audit/" + rid).json()
+    assert audit["receipt"] == response.json()
+    assert audit["position"] == before | dict(fulfillment="attested")
+    assert len(audit["transfers"]) == 2
+    assert (
+        c.post(API + "/statements", json=line(pay, refunded_paise=2929)).json()[
+            "status"
+        ]
+        == "matched"
+    )
+    assert report(c, pay)["fulfillment"] == "attested"
+
+
+def test_receipt_validation_and_refund(account):
+    db, pay, c = account
+    body = delivery(db, pay)
+    for key, value, code in [
+        ("gross_paise", 1, 409),
+        ("gross_paise", 29.29, 422),
+        ("order_id", "order_wrong", 409),
+        ("merchant_id", "other", 409),
+        ("currency", "USD", 422),
+        ("outcome", "partial", 422),
+        ("evidence_sha256", "bad", 422),
+        ("actor", "invented", 422),
+    ]:
+        assert c.post(API + "/receipts", json=body | {key: value}).status_code == code
+    assert c.get(API + "/audit/" + pay.request_id).json()["receipt"] is None
+    assert (
+        c.post(API + "/statements", json=line(pay, refunded_paise=2929)).json()[
+            "status"
+        ]
+        == "matched"
+    )
+    assert report(c, pay)["fulfillment"] == "fully_refunded"
+    assert c.post(API + "/receipts", json=body).status_code == 409
+
+
+def test_duplicate_evidence_cannot_cover_two_orders(account):
+    db, pay, c = account
+    a = delivery(db, pay)
+    req, _ = pending(db, make_policy(db))
+    b = delivery(db, db.get(PaymentRecord, req.request_id))
+    b["evidence_sha256"] = a["evidence_sha256"]
+
+    def post(body):
+        return TestClient(app, headers=H).post(API + "/receipts", json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(post, [a, b])) == [200, 409]
+
+
+def test_unbound_and_uncaptured_receipts_rejected(account):
+    db, pay, c = account
+    capture(db, pay)
+    assert report(c, pay)["fulfillment"] == "merchant_unbound"
+    body = delivery(db, pay)
+    pay.state = "created"
+    db.commit()
+    assert c.post(API + "/receipts", json=body).status_code == 409
+    assert TestClient(app).post(API + "/receipts", json=body).status_code == 401
+
+
+def test_receipt_disagreement_surfaces_in_audit_and_monitor(account):
+    from app.core.finance_scan import scan
+    from app.models.db import DeliveryReceipt, FinanceScan
+
+    db, pay, c = account
+    db.query(FinanceScan).delete()
+    body = delivery(db, pay)
+    assert c.post(API + "/receipts", json=body).status_code == 200
+    # Simulate corruption with the test database owner, outside runtime permissions.
+    db.get(DeliveryReceipt, pay.request_id).merchant_id = "different"
+    db.commit()
+    scan(db)
+    assert report(c, pay)["fulfillment"] == "mismatch"
+    assert (
+        db.query(Incident)
+        .filter_by(kind="receipt_mismatch", entity_id=pay.request_id)
+        .one()
+        .severity
+        == "critical"
+    )
