@@ -395,6 +395,19 @@ assert http("/api/risk/guard", body)[0] == 200
 restore_request = purchase()
 assert http("/api/transactions/evaluate", restore_request)[1]["verdict"] == "APPROVE"
 rid = restore_request["request_id"]
+# Capture an independent reference before dumping. Keep row digests out of CI logs.
+baseline = compose(
+    "exec",
+    "-T",
+    "-e",
+    "SENTINEL_DISPATCH_PAUSED=1",
+    "backend1",
+    "python",
+    "-m",
+    "app.ops.recovery",
+    "baseline",
+)
+check("backup_inventory", json.loads(baseline)["review"]["pending"] >= 1)
 start = time.perf_counter()
 dump = compose(
     "exec", "-T", "postgres", "pg_dump", "-U", "sentinel", "-d", "sentinel", "-Fc"
@@ -419,6 +432,7 @@ try:
         "-d",
         "sentinel_restore_test",
         "--no-owner",
+        "--single-transaction",
         input=dump,
     )
     restored = (
@@ -456,6 +470,35 @@ try:
     check(
         "backup_restore_records_and_schema",
         int(restored) > 20 and revision == SCHEMA_REVISION,
+    )
+
+    def verify_copy(expected_code):
+        # Invoke the command in the backend image with the restored database URL.
+        result = compose(
+            "exec",
+            "-T",
+            "-e",
+            "SENTINEL_DISPATCH_PAUSED=1",
+            "backend1",
+            "python",
+            "-c",
+            """import os,subprocess,sys
+from sqlalchemy.engine import make_url
+url=make_url(os.environ["SENTINEL_DATABASE_URL"])
+os.environ["SENTINEL_DATABASE_URL"]=url.set(database="sentinel_restore_test").render_as_string(hide_password=False)
+result=subprocess.run([sys.executable,"-m","app.ops.recovery","verify"])
+if result.returncode!=int(sys.argv[1]):
+    raise SystemExit("Unexpected recovery status")
+""",
+            str(expected_code),
+            input=baseline,
+        )
+        return json.loads(result)
+
+    audit = verify_copy(2)
+    check(
+        "restore_requires_pending_review",
+        not audit["errors"] and audit["review"]["pending"] >= 1,
     )
     # Exercise the real runtime role against the restored snapshot. An open
     # database guard models a backup that predates an incident freeze.
@@ -499,6 +542,29 @@ print("restored_dispatch_paused")
     check(
         "restored_pending_approval_cannot_dispatch_while_paused",
         output.strip() == b"restored_dispatch_paused",
+    )
+    # Damage only the disposable restore. A missing transfer must fail both checks.
+    compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-U",
+        "sentinel",
+        "-d",
+        "sentinel_restore_test",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        """UPDATE dispatch_guard SET frozen=true WHERE id=1;
+        DELETE FROM ledger_transfers WHERE id=(SELECT min(l.id) FROM ledger_transfers l
+        JOIN payments p USING(request_id) WHERE p.state='pending')""",
+    )
+    damaged = verify_copy(1)
+    check(
+        "restore_detects_lost_transfer",
+        damaged["errors"].get("inventory_mismatch") == 1
+        and damaged["errors"].get("ledger_mismatch", 0) > 0,
     )
 finally:
     compose(
