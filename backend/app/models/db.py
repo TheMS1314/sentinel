@@ -8,6 +8,7 @@ import os
 from datetime import datetime, timezone
 from sqlalchemy import (
     create_engine,
+    MetaData,
     Column,
     String,
     Integer,
@@ -500,8 +501,23 @@ class ApprovalDelivery(Base):
 
 
 from app.models.ledger_v1 import tables as ledger_tables
+from app.models.exposure_v1 import table as exposure_table
+
+payment_exposure = exposure_table(
+    Base.metadata if engine.dialect.name == "postgresql" else MetaData()
+)
 
 _lines, _journal = ledger_tables(Base.metadata)
+
+
+def use_payment_exposure(db):
+    # Only service sessions with the scope listener may read the projection.
+    # Scoped readers continue to use their RLS-filtered payment records.
+    return (
+        db.bind.dialect.name == "postgresql"
+        and isinstance(db, SessionLocal.class_)
+        and db.info.get("reader") is None
+    )
 
 
 class SettlementLine(Base):

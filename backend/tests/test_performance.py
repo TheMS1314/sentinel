@@ -121,11 +121,10 @@ def test_paced_shared_budget(estate):
         r.amount_paise == 1 and r.debit == "reserved" and r.credit == "available"
         for r in entries
     )
-    assert (
-        totals(db, org, month_now(db), config["teams"])["organization"]
-        == len(approved)
-        <= cap
-    )
+    month = month_now(db)
+    raw = totals(db, org, month, config["teams"])
+    assert raw == totals(db, org, month, config["teams"], projected=True)
+    assert raw["organization"] == len(approved) <= cap
     assert ids.count() == sum(r["decisions"] for r in reports.values())
     completed = sum(r["decisions"] for r in reports.values())
     assert all(r["failed"] == 0 and r["decisions"] > 0 for r in reports.values()), (
@@ -317,3 +316,37 @@ def test_isolated_clock_bounds_queued_work_during_parent_pause(monkeypatch):
     )
     assert result["start_lag"]["p95_ms"] >= 1000
     assert not result["meets_target"]
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL exposure")
+def test_pending_context_avoids_history_scan(estate):
+    from sqlalchemy import event
+    from app.core.audit_logger import AuditLogger
+
+    db, _, _, policies = estate
+    plan(estate)
+    policy = policies[0]
+    worker = evaluator(db)
+    for amount in (2.29, 3.50):
+        assert (
+            worker.evaluate_transaction(policy, request(policy, amount=amount)).verdict
+            == "APPROVE"
+        )
+
+    statements = []
+    conn = db.connection()
+
+    def collect(conn, cursor, statement, *args):
+        statements.append(statement.lower())
+
+    event.listen(conn, "before_cursor_execute", collect)
+    try:
+        assert AuditLogger(db).evaluation_context(request(policy), policy) == (
+            [],
+            579,
+            2,
+        )
+    finally:
+        event.remove(conn, "before_cursor_execute", collect)
+    assert len(statements) == 1
+    assert "payment_exposure" in statements[0] and "payments" not in statements[0]

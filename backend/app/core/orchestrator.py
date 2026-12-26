@@ -398,16 +398,17 @@ class SentinelOrchestrator:
                             self.db, request.request_id, workflow, "approval.requested"
                         )
                 if decision.verdict == "APPROVE" and execute_payment:
+                    reserved_at = processing_time(self.db)
                     self.db.add(
                         PaymentRecord(
                             request_id=request.request_id,
                             amount_paise=paise(request.amount),
                             state="pending",
-                            updated_at=processing_time(self.db),
+                            updated_at=reserved_at,
                             authorization_policy_id=policy.policy_id,
                             authorizing_credential_version=actor_version,
                             authorized_merchant_version=request.merchant_version,
-                            dispatch_expires_at=processing_time(self.db)
+                            dispatch_expires_at=reserved_at
                             + timedelta(
                                 seconds=integer(
                                     "SENTINEL_APPROVAL_TTL_SECONDS",

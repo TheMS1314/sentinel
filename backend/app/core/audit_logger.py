@@ -18,7 +18,13 @@ from datetime import timedelta
 from app.core.validation import utc_timestamp
 from app.core.intelligence import processing_time
 
-from app.models.db import TransactionRecord, DecisionRecord, PaymentRecord
+from app.models.db import (
+    TransactionRecord,
+    DecisionRecord,
+    PaymentRecord,
+    payment_exposure,
+    use_payment_exposure,
+)
 from app.models.policy import TransactionRequest, Decision, HistoryItem
 
 
@@ -52,7 +58,6 @@ class AuditLogger:
         )
         self.db.add(record)
         self.db.flush()
-        self.db.refresh(record)
         return record
 
     def log_decision(self, decision: Decision, policy=None) -> DecisionRecord:
@@ -77,7 +82,6 @@ class AuditLogger:
         )
         self.db.add(record)
         self.db.flush()
-        self.db.refresh(record)
         return record
 
     def update_razorpay_status(
@@ -192,7 +196,7 @@ class AuditLogger:
         # Count every attempt, including blocks, independently of financial
         # exposure. Both aggregates share a snapshot and one database round trip.
         attempts = (
-            self.db.query(func.count(TransactionRecord.id))
+            self.db.query(func.count())
             .filter(
                 TransactionRecord.agent_id == request.agent_id,
                 TransactionRecord.requested_at_iso
@@ -204,13 +208,48 @@ class AuditLogger:
             .correlate(None)
             .scalar_subquery()
         )
-        committed, count = (
-            self._daily_payments(request.agent_id, timestamp.date().isoformat())
-            .with_entities(
-                func.coalesce(func.sum(PaymentRecord.amount_paise), 0), attempts
+        day = timestamp.date().isoformat()
+        if use_payment_exposure(self.db):
+            exposure = payment_exposure.c
+            committed, count, history_exists = (
+                self.db.query(
+                    func.coalesce(
+                        func.sum(exposure.amount_paise).filter(
+                            exposure.budget_day == day
+                        ),
+                        0,
+                    ),
+                    attempts,
+                    func.bool_or(
+                        exposure.state.in_(("created", "mock", "captured"))
+                        & (exposure.amount_paise > 0)
+                    ),
+                )
+                .filter(
+                    exposure.agent_id == request.agent_id,
+                    exposure.state.in_(
+                        (
+                            "pending",
+                            "processing",
+                            "unknown",
+                            "created",
+                            "mock",
+                            "captured",
+                        )
+                    ),
+                )
+                .one()
             )
-            .one()
-        )
+            if not history_exists:
+                return [], int(committed), int(count)
+        else:
+            committed, count = (
+                self._daily_payments(request.agent_id, day)
+                .with_entities(
+                    func.coalesce(func.sum(PaymentRecord.amount_paise), 0), attempts
+                )
+                .one()
+            )
         history = self.get_recent_transactions_for_agent(
             request.agent_id,
             limit=200,

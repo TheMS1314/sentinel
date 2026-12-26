@@ -161,6 +161,10 @@ def test_rollover_and_policy_revision(estate, state, carry, current):
     db.flush()
     assert totals(db, org, "2026-12", config["teams"])["organization"] == 5000 * current
     assert totals(db, org, "2027-01", config["teams"])["organization"] == 5000 * carry
+    for month in ("2026-12", "2027-01"):
+        assert totals(db, org, month, config["teams"], projected=True) == totals(
+            db, org, month, config["teams"]
+        )
 
 
 def test_concurrent_agents_compete_for_last_reservation(estate):
@@ -306,3 +310,41 @@ def test_lock_timeout_rolls_back_before_same_id_redelivery(estate):
         assert worker.evaluate_transaction(p, order).verdict == "APPROVE"
         assert worker.evaluate_transaction(p, order).verdict == "APPROVE"
     assert totals(db, org, month_now(db), config["teams"])["organization"] == 50000
+
+
+def test_exposure_lifecycle(estate):
+    from app.core.audit_logger import AuditLogger
+
+    db, org, _, policies = estate
+    teams = plan(estate)["teams"]
+    policy = policies[0]
+    worker = evaluator(db)
+    for amount in (2.29, 3.51):
+        d = worker.evaluate_transaction(policy, request(policy, amount=amount))
+        assert d.verdict == "APPROVE"
+    audit = AuditLogger(db)
+    payment = db.get(PaymentRecord, d.request_id)
+    day = payment.budget_day
+
+    def check(expected):
+        db.flush()
+        _, committed, _ = audit.evaluation_context(request(policy), policy)
+        assert committed == expected == audit.budget_totals(policy.agent_id, day)[0]
+        assert totals(db, org, day[:7], teams, projected=True) == totals(
+            db, org, day[:7], teams
+        )
+
+    check(580)
+    payment.budget_day = None
+    payment.state = "processing"
+    check(580)
+    payment.state = "captured"
+    check(580)
+    payment.state = "failed"
+    check(229)
+    db.rollback()
+    check(580)
+    db.delete(db.get(PaymentRecord, d.request_id))
+    check(229)
+    db.rollback()
+    check(580)

@@ -61,7 +61,7 @@ Investigate a missing checkpoint after startup, a stalled monitor (no progress f
 
 ## Upgrade
 
-Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0015_delivery_receipts` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
+Drain API and worker writers. Back up and verify restore, migrate through Alembic revision `0016_payment_exposure` as the schema owner, then reapply restricted runtime grants before restarting. Resolve invalid legacy states or amounts against original evidence if migration stops. Compare opening entries with current reserved, mock and captured exposure. Already released positions start at zero. Prior transitions and refund history cannot be inferred from current state.
 
 Use PostgreSQL with a trusted schema owner and a separate restricted runtime role. Verify the first full scan completes in Operations, make a test reservation, cancel it and confirm both journal rows and zero balances. The runtime can read the journal and append statements. Database owners retain elevated privileges. Keep independent backups. SQLite is for local development. Roll back by stopping writers and restoring a reconciled backup with the corresponding application version, accounting for any activity since backup.
 

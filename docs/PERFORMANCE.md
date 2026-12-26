@@ -23,7 +23,7 @@ For the long rehearsal use `SENTINEL_PERFORMANCE_PROFILE=pilot` with `--timeout=
 
 Four synthetic agents in three teams share one organization. One-paise grocery requests make the organization cap bind halfway through the burst if every arrival is served. Test policies raise only their own velocity ceiling. The workload exercises actual authorization, organization locking, audit writes, reservation and ledger triggers. Dispatch is mocked. It excludes ingress, external providers, Redis, authentication middleware, semantic reasoning and capture history. A hard cap check is not evidence of provider throughput.
 
-The test compares the approved IDs with the payment and transfer IDs, checks debit and credit accounts, amounts, persisted decision counts and budget consumption. Missed arrivals never consume capacity. If completed requests do not reach the limit, the timed run cannot establish behavior at exhaustion. The separate 100-attempt last-reservation test in test_budgets.py checks that race.
+The test compares the approved IDs with the payment and transfer IDs, checks debit and credit accounts, amounts, persisted decision counts and budget consumption from both the underlying payments and daily exposure totals. Missed arrivals never consume capacity. If completed requests do not reach the limit, the timed run cannot establish behavior at exhaustion. The separate 100-attempt last-reservation test in test_budgets.py checks that race.
 
 ## Reading the two SENTINEL_LOAD lines
 

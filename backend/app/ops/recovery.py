@@ -82,6 +82,13 @@ def findings(db):
             elif delivery in {"merchant_unbound", "awaiting_receipt"}:
                 review[delivery] += 1
     for name, sql in {
+        "exposure_mismatch": """WITH expected AS (
+            SELECT t.agent_id, coalesce(p.budget_day,left(t.requested_at_iso,10)) AS budget_day,
+                   p.state, sum(p.amount_paise) AS amount_paise
+            FROM payments p JOIN transactions t USING(request_id) GROUP BY 1,2,3)
+            SELECT count(*) FROM expected e FULL JOIN payment_exposure x
+            USING(agent_id,budget_day,state)
+            WHERE coalesce(e.amount_paise,0) <> coalesce(x.amount_paise,0)""",
         "orphan_transfers": "SELECT count(*) FROM ledger_transfers l LEFT JOIN payments p USING(request_id) WHERE p.request_id IS NULL",
         "invalid_claims": "SELECT count(*) FROM dispatch_claims c LEFT JOIN payments p USING(request_id) WHERE p.request_id IS NULL OR c.amount_paise <> p.amount_paise OR p.state='pending'",
         "missing_decisions": "SELECT count(*) FROM payments p LEFT JOIN decisions d USING(request_id) WHERE d.request_id IS NULL",

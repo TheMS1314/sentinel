@@ -32,6 +32,9 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
         for statement in (
             "CREATE TABLE public.forbidden_runtime_table(id INT)",
             "DELETE FROM public.transactions WHERE false",
+            "INSERT INTO payment_exposure DEFAULT VALUES",
+            "UPDATE payment_exposure SET amount_paise=0 WHERE false",
+            "DELETE FROM payment_exposure WHERE false",
             "INSERT INTO ledger_transfers DEFAULT VALUES",
             "UPDATE ledger_transfers SET amount_paise=0 WHERE false",
             "DELETE FROM ledger_transfers WHERE false",

@@ -49,7 +49,7 @@ Only use the exit status of the verifier itself. The example captures it in `res
 
 ## Coverage and limitations
 
-A read-only repeatable-read transaction checks schema revision, restricted grants, row security, ledger triggers and the freeze. It streams counts and SHA-256 digests of ordered PostgreSQL JSONB rows for organizations, teams, budget plans, policies, merchant identities, transactions, decisions, review events, payments, dispatch claims, provider events, journal transfers, settlement lines and receipts. Payment error text and update timestamps are excluded because paused polling can change them. Use matching PostgreSQL versions, encodings and collations. Each command sees its own snapshot. Concurrent changes can invalidate the comparison.
+A read-only repeatable-read transaction checks schema revision, restricted grants, row security, ledger and payment exposure triggers and the freeze. It streams counts and SHA-256 digests of ordered PostgreSQL JSONB rows for organizations, teams, budget plans, policies, merchant identities, transactions, decisions, review events, payments, dispatch claims, provider events, journal transfers, settlement lines and receipts. Payment error text and update timestamps are excluded because paused polling can change them. Use matching PostgreSQL versions, encodings and collations. Each command sees its own snapshot. Concurrent changes can invalidate the comparison.
 
 The inventory does not cover every database object, session, credential, queue payload or operational setting. Verify those separately. A digest cannot authenticate a baseline an attacker can also replace. A matching backup may still be stale. For an unplanned point-in-time recovery without a trusted matching baseline, keep the deployment paused and reconstruct the gap from independent logs and provider evidence. Never generate a replacement baseline from the copy to claim recovery.
 
@@ -63,3 +63,5 @@ The inventory does not cover every database object, session, credential, queue p
 ## Automated evidence
 
 Container acceptance stops Redis and PostgreSQL separately, checks admission and readiness, then restores a custom archive to a disposable database. It checks a pending reservation, removes the database freeze on the copy to exercise the external pause, then refreezes and deletes one copied ledger transfer. The final verification must detect both the changed inventory and the incorrect balance. This destructive step belongs only in the throwaway CI stack.
+
+The `exposure_mismatch` finding counts agent, day and payment state combinations whose derived balances disagree with source payments. Zero balances left after a state transition are valid. A nonzero count prevents a clean baseline. Keep writers stopped and reconcile the source records and derived balances before resuming. Direct runtime updates to the derived table are forbidden.
