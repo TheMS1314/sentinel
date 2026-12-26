@@ -79,7 +79,12 @@ def test_paced_shared_budget(estate):
     reports = {}
     for label, rate, seconds in [("steady", 20, steady), ("burst", 100, burst)]:
         reports[label] = measure(
-            submit, rate=rate, seconds=seconds, workers=2 if profile == "smoke" else 8
+            submit,
+            rate=rate,
+            seconds=seconds,
+            workers=2 if profile == "smoke" else 8,
+            stop_on_drop=profile == "pilot"
+            and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
         print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
     ids = db.query(TransactionRecord.request_id).filter(
@@ -186,3 +191,71 @@ def test_database_counts_skip_history_scans(estate):
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_drop_diagnostics(monkeypatch, late):
+    from app.loadtest import paced
+
+    ticks = iter([0, 0, 1 if late else 0, 1, 1])
+    monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
+
+    class Busy:
+        def acquire(self, blocking):
+            assert not late and not blocking
+            return False
+
+    monkeypatch.setattr(paced, "BoundedSemaphore", lambda _: Busy())
+    report = measure(None, rate=1, seconds=1)
+    assert report["dropped"] == 1
+    assert report["dropped_late"] == int(late)
+    assert report["dropped_saturated"] == int(not late)
+    assert report["first_drop"]["index"] == 0
+    assert not report["meets_target"]
+
+
+def test_stop_on_drop_fails_without_submitting(monkeypatch):
+    from app.loadtest import paced
+
+    ticks = iter([0, 0, 1])
+    monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
+    with pytest.raises(AssertionError, match="Missed arrival 0 .*late"):
+        measure(None, rate=1, seconds=1, stop_on_drop=True)
+
+
+def test_completed_tasks_are_counted_once(monkeypatch):
+    from app.loadtest import paced
+
+    class Immediate:
+        def __init__(self, max_workers):
+            self.outstanding = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            assert self.outstanding == 0
+
+        def submit(self, invoke, i, due):
+            from concurrent.futures import Future
+
+            result = Future()
+            result.set_result(invoke(i, due))
+            self.outstanding += 1
+            assert self.outstanding <= 2
+
+            def take():
+                self.outstanding -= 1
+                return Future.result(result)
+
+            result.result = take
+            return result
+
+    monkeypatch.setattr(paced, "ThreadPoolExecutor", Immediate)
+    monkeypatch.setattr(paced, "sleep", lambda _: None)
+    monkeypatch.setattr(paced, "perf_counter", lambda: 0)
+    result = measure(
+        lambda i: "BLOCK" if i % 2 else "APPROVE", rate=7, seconds=1, workers=1
+    )
+    assert result["outcomes"] == {"APPROVE": 4, "BLOCK": 3}
+    assert result["dropped"] == 0

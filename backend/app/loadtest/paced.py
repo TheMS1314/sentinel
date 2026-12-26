@@ -43,7 +43,7 @@ def summarize(samples, offered, seconds, elapsed):
     )
 
 
-def measure(submit, *, rate, seconds, workers=8):
+def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False):
     """The caller supplies an isolated operation. No retries or unbounded backlog."""
     if (
         any(
@@ -54,7 +54,11 @@ def measure(submit, *, rate, seconds, workers=8):
     ):
         raise ValueError("Invalid load profile")
     slots = BoundedSemaphore(workers)
-    futures = []
+    # Retain compact measurements, not every completed Future and its locks.
+    pending = []
+    samples = []
+    late = saturated = 0
+    first_drop = None
 
     def invoke(i, due):
         try:
@@ -86,10 +90,30 @@ def measure(submit, *, rate, seconds, workers=8):
             if wait > 0:
                 sleep(wait)
             # Never generate a catch-up burst after the driver stalls.
-            if perf_counter() - due >= 1 / rate or not slots.acquire(blocking=False):
+            lag = perf_counter() - due
+            if lag >= 1 / rate:
+                late += 1
+            elif not slots.acquire(blocking=False):
+                saturated += 1
+            else:
+                pending.append(pool.submit(invoke, i, due))
+                if len(pending) >= 2 * workers:
+                    active = []
+                    for task in pending:
+                        if task.done():
+                            samples.append(task.result())
+                        else:
+                            active.append(task)
+                    pending = active
                 continue
-            futures.append(pool.submit(invoke, i, due))
-        samples = [f.result() for f in futures]
+            if first_drop is None:
+                first_drop = dict(index=i, lag_ms=round(lag * 1000, 3))
+                if stop_on_drop:
+                    reason = "late" if late else "saturated"
+                    raise AssertionError(
+                        f"Missed arrival {i} at {rate}/s ({reason}, lag {lag * 1000:.3f} ms)"
+                    )
+        samples.extend(f.result() for f in pending)
         remaining = start + seconds - perf_counter()
         if remaining > 0:
             sleep(remaining)
@@ -98,5 +122,8 @@ def measure(submit, *, rate, seconds, workers=8):
         rate=rate,
         seconds=seconds,
         workers=workers,
+        dropped_late=late,
+        dropped_saturated=saturated,
+        first_drop=first_drop,
         **summarize(samples, rate * seconds, seconds, elapsed),
     )
