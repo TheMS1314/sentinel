@@ -1,0 +1,9 @@
+{
+  "results": [
+    {"url":"https://www.fca.org.uk/synthetic-demo","title":"Synthetic notice","highlights":["Example only: example.com is mentioned here."]},
+    {"url":"https://www.fca.org.uk/synthetic-demo","title":"Duplicate example.com"},
+    {"url":"https://www.ftc.gov/synthetic-other","title":"example.com.other.org"},
+    {"url":"https://www.sec.gov/synthetic-other","title":"unrelatedexample.com"},
+    {"url":"https://www.ftc.gov.invalid/fake","title":"example.com"}
+  ]
+}

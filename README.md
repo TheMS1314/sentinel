@@ -4,6 +4,8 @@ Sentinel evaluates proposed agent purchases against an owner-configured policy, 
 
 [Shadow Mode and historical replay](docs/SHADOW.md) compares policy snapshots against CSV files or a mirrored stream in an isolated advisory worker.
 
+[Merchant research with Exa](docs/MERCHANT_RESEARCH.md) is an optional CLI for finding regulator notices. A human checks each lead. Search results never enter the payment decision flow automatically.
+
 ## Decision flow
 
 ```mermaid
@@ -179,3 +181,7 @@ Read [Shadow Mode](docs/SHADOW.md), [team isolation](docs/ORGANIZATIONS.md), [sh
 - Scope changes issue a replacement key, invalidate prior sessions and retain the original expiry. Save the new credential when issued. A revoked credential requires explicit rotation before a scope change.
 - Development simulation endpoints record scenario history but do not reserve or dispatch payments. Scenario holds cannot become payable. Development scenarios can affect recorded attempt history. Use the isolated replay worker for comparisons without operational writes.
 - Select team approval thresholds explicitly and keep destination URLs disabled until the receiving system is trusted for all teams. Shared budget and approval history are outside historical shadow replay.
+
+## License
+
+Copyright 2026 Meer Patel. Sentinel is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies retain their own licenses.
