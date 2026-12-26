@@ -12,6 +12,11 @@ import httpx
 from app.core.intelligence_schemas import normalize_domain
 
 SOURCES = ("www.ftc.gov", "www.fca.org.uk", "www.sec.gov", "www.rbi.org.in")
+MEDIA = ("www.reuters.com", "apnews.com", "www.bbc.com")
+CHANNELS = {
+    "regulatory": (SOURCES, "consumer warning or enforcement notice"),
+    "media": (MEDIA, "fraud allegations investigation or consumer complaints"),
+}
 LIMIT = 256 * 1024
 
 
@@ -34,13 +39,14 @@ def public_domain(value):
     return domain
 
 
-def search(client, domain, key):
+def search(client, domain, key, *, channel="regulatory"):
     if not key or not key.isascii() or not key.isprintable() or not key.strip():
         raise ValueError("EXA_API_KEY required")
+    sources, terms = CHANNELS[channel]
     body = {
-        "query": f'"{public_domain(domain)}" consumer warning or enforcement notice',
+        "query": f'"{public_domain(domain)}" {terms}',
         "type": "auto",
-        "includeDomains": list(SOURCES),
+        "includeDomains": list(sources),
         "numResults": 10,
         "contents": {"highlights": True},
     }
@@ -63,7 +69,7 @@ def search(client, domain, key):
         return json.loads(raw.decode("utf-8"))
 
 
-def source_url(url):
+def source_url(url, *, channel="regulatory"):
     if (
         not isinstance(url, str)
         or not re.fullmatch(r"[!-~]{1,2048}", url)
@@ -76,7 +82,7 @@ def source_url(url):
         return False
     return (
         parts.scheme == "https"
-        and parts.netloc in SOURCES
+        and parts.netloc in CHANNELS[channel][0]
         and parts.path.startswith("/")
         and not parts.path.startswith("//")
         and "?" not in url
@@ -84,17 +90,20 @@ def source_url(url):
     )
 
 
-def review(domain, payload, origin):
+def review(domain, payload, origin, *, channel="regulatory"):
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list) or len(results) > 10:
         raise ValueError("Unexpected results")
-    mentions = re.compile(r"(?<![\w.-])" + re.escape(domain) + r"(?![\w-]|\.\w)", re.I)
+    # IDNA treats three additional characters as domain label separators.
+    mentions = re.compile(
+        r"(?<![\w.。．｡-])" + re.escape(domain) + r"(?![\w-]|[.。．｡]\w)", re.I
+    )
     leads = {}
     for item in results:
         if not isinstance(item, dict):
             raise ValueError("Invalid result")
         url = item.get("url")
-        if not source_url(url) or url in leads:
+        if not source_url(url, channel=channel) or url in leads:
             continue
         highlights = item.get("highlights", [])
         if not isinstance(highlights, list):

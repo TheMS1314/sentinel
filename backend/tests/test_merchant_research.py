@@ -65,6 +65,12 @@ def test_source_filter(url):
     "text",
     [
         "store.example.com",
+        "store。example.com",
+        "example.com。au",
+        "store．example.com",
+        "example.com．au",
+        "store｡example.com",
+        "example.com｡au",
         "example.com.au",
         "example.com-foo",
         "example.com2",

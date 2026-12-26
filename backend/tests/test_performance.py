@@ -1,10 +1,12 @@
 """PostgreSQL shared-budget workload. No network or payment dispatch."""
 
+import gc
 import json
 import os
 import pytest
 from sqlalchemy.exc import OperationalError, TimeoutError
 from app.core.budgets import totals, month_now
+from app.core.orchestrator import SentinelOrchestrator
 from app.loadtest.paced import measure, percentiles, summarize
 from app.models.db import (
     SessionLocal,
@@ -58,12 +60,16 @@ def test_paced_shared_budget(estate):
     db.commit()
     config = plan(estate, organization=cap)
 
+    class LocalWorker(SentinelOrchestrator):
+        def dispatch_payment(self, request_id):
+            pass
+
     def submit(i):
         policy = policies[i % len(policies)]
         with SessionLocal() as session:
             try:
                 return (
-                    evaluator(session)
+                    LocalWorker(session)
                     .evaluate_transaction(policy, request(policy, amount=0.01))
                     .verdict
                 )
@@ -76,10 +82,17 @@ def test_paced_shared_budget(estate):
             except TimeoutError:
                 return "pool_timeout"
 
+    # Collect setup garbage once. Automatic collection stays enabled throughout.
+    gc.collect()
     reports = {}
     for label, rate, seconds in [("steady", 20, steady), ("burst", 100, burst)]:
         reports[label] = measure(
-            submit, rate=rate, seconds=seconds, workers=2 if profile == "smoke" else 8
+            submit,
+            rate=rate,
+            seconds=seconds,
+            workers=2 if profile == "smoke" else 8,
+            stop_on_drop=profile == "pilot"
+            and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
         print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
     ids = db.query(TransactionRecord.request_id).filter(
@@ -163,3 +176,111 @@ def test_context_bounds_queries_and_counts_blocks(estate):
     assert attempts == 2 and spent == 229
     assert len(history) == 1 and history[0].verdict == "APPROVE"
     assert "policy_snapshot" not in statements[-1]
+    assert history[0].request == approved
+    assert history[0].payment_status == "mock"
+    assert "submitted_credential_version" not in statements[-1]
+
+
+def test_database_counts_skip_history_scans(estate):
+    from app.core.rule_engine import RuleEngine
+
+    class UnreadableHistory(list):
+        def __iter__(self):
+            pytest.fail("Database totals already cover spend and velocity")
+
+    policy = estate[-1][0]
+    txn = request(policy)
+    rules = RuleEngine()
+    expected = rules.evaluate(policy, txn, [])
+    assert "velocity_limit" in expected.checked_rules
+    assert (
+        rules.evaluate(
+            policy, txn, UnreadableHistory(), reserved_total_paise=0, attempt_count=0
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_drop_diagnostics(monkeypatch, late):
+    from app.loadtest import paced
+
+    ticks = iter([0, 0, 1 if late else 0, 1, 1])
+    monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
+
+    class Busy:
+        def acquire(self, blocking):
+            assert not late and not blocking
+            return False
+
+    monkeypatch.setattr(paced, "BoundedSemaphore", lambda _: Busy())
+    report = measure(None, rate=1, seconds=1)
+    assert report["dropped"] == 1
+    assert report["dropped_late"] == int(late)
+    assert report["dropped_saturated"] == int(not late)
+    assert report["first_drop"]["index"] == 0
+    assert not report["meets_target"]
+
+
+def test_stop_on_drop_fails_without_submitting(monkeypatch):
+    from app.loadtest import paced
+
+    ticks = iter([0, 0, 1])
+    monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
+    with pytest.raises(AssertionError, match="Missed arrival 0 .*late"):
+        measure(None, rate=1, seconds=1, stop_on_drop=True)
+
+
+def test_completed_tasks_are_counted_once(monkeypatch):
+    from app.loadtest import paced
+
+    class Immediate:
+        def __init__(self, max_workers):
+            self.outstanding = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            assert self.outstanding == 0
+
+        def submit(self, invoke, i, due):
+            from concurrent.futures import Future
+
+            result = Future()
+            result.set_result(invoke(i, due))
+            self.outstanding += 1
+            assert self.outstanding <= 2
+
+            def take():
+                self.outstanding -= 1
+                return Future.result(result)
+
+            result.result = take
+            return result
+
+    monkeypatch.setattr(paced, "ThreadPoolExecutor", Immediate)
+    monkeypatch.setattr(paced, "sleep", lambda _: None)
+    monkeypatch.setattr(paced, "perf_counter", lambda: 0)
+    result = measure(
+        lambda i: "BLOCK" if i % 2 else "APPROVE", rate=7, seconds=1, workers=1
+    )
+    assert result["outcomes"] == {"APPROVE": 4, "BLOCK": 3}
+    assert result["dropped"] == 0
+
+
+def test_deterministic_approval_skips_semantic_initialization(estate, monkeypatch):
+    from app.core import orchestrator
+
+    db, _, _, policies = estate
+    plan(estate)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Deterministic approval should skip retrieval and inference setup")
+
+    monkeypatch.setattr(orchestrator, "CaseRetriever", unexpected)
+    monkeypatch.setattr(orchestrator, "LLMReasoner", unexpected)
+    assert (
+        evaluator(db).evaluate_transaction(policies[0], request(policies[0])).verdict
+        == "APPROVE"
+    )

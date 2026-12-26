@@ -86,18 +86,18 @@ class RuleEngine:
         # Count commitments as well as captures. Unresolved holds and blocked
         # attempts never create reservations and do not consume allowance.
         checked.append("max_daily_total")
-        today_total_paise = sum(
-            paise(item.request.amount)
-            for item in recent_history
-            if item.counts_against_budget
-            and (
-                item.budget_day
-                or utc_timestamp(item.request.requested_at_iso).date().isoformat()
+        today_total_paise = reserved_total_paise
+        if today_total_paise is None:
+            today_total_paise = sum(
+                paise(item.request.amount)
+                for item in recent_history
+                if item.counts_against_budget
+                and (
+                    item.budget_day
+                    or utc_timestamp(item.request.requested_at_iso).date().isoformat()
+                )
+                == utc_timestamp(request.requested_at_iso).date().isoformat()
             )
-            == utc_timestamp(request.requested_at_iso).date().isoformat()
-        )
-        if reserved_total_paise is not None:
-            today_total_paise = reserved_total_paise
         projected_total = today_total_paise + paise(request.amount)
         if projected_total > paise(policy.max_daily_total):
             return RuleEngineResult(
@@ -158,18 +158,18 @@ class RuleEngine:
         # some of those attempts were blocked. This is intentionally
         # different from the daily-total check above.
         checked.append("velocity_limit")
-        window_start = utc_timestamp(request.requested_at_iso) - timedelta(
-            minutes=policy.velocity.window_minutes
-        )
-        recent_count = sum(
-            1
-            for item in recent_history
-            if window_start
-            <= utc_timestamp(item.request.requested_at_iso)
-            <= utc_timestamp(request.requested_at_iso)
-        )
-        if attempt_count is not None:
-            recent_count = attempt_count
+        recent_count = attempt_count
+        if recent_count is None:
+            window_start = utc_timestamp(request.requested_at_iso) - timedelta(
+                minutes=policy.velocity.window_minutes
+            )
+            recent_count = sum(
+                1
+                for item in recent_history
+                if window_start
+                <= utc_timestamp(item.request.requested_at_iso)
+                <= utc_timestamp(request.requested_at_iso)
+            )
         if recent_count + 1 > policy.velocity.max_count:
             reasons.append(
                 f"{recent_count + 1} transactions within "

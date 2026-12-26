@@ -34,3 +34,11 @@ The test compares the approved IDs with the payment and transfer IDs, checks deb
 The isolated Compose acceptance script preserves its 24-request concurrent HTTP sample and adds paced hard-cap checks at 20/s for two seconds and 100/s for one second. These use the local reverse proxy, application replicas, authentication and shared quotas. Every decision must be BLOCK. HTTP 429 and 503 are counted separately and prevent a passing performance result. Unexpected failures or no decisions fail the smoke check. See the http_hard_cap entries in the container acceptance artifact.
 
 The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.
+
+## Diagnosing missed arrivals
+
+The driver counts arrivals at least one interval late as `dropped_late`. For arrivals still within the interval, a full worker pool increments `dropped_saturated`. The sum equals `dropped`. The first drop records its zero-based index and scheduler lag in milliseconds. Neither category counts as a decision. Completed tasks are periodically reduced to measurement tuples so the driver does not retain thousands of completed futures and their locks.
+
+For an early pilot check set `SENTINEL_STOP_ON_DROP=1` with the pilot profile. The first missed arrival fails the test after outstanding tasks drain. This incomplete run produces no accounting or capacity verdict for the interrupted stage. Leave the variable unset for full distributions and post-run ledger checks. Both modes retain the same arrival deadlines and pass criteria.
+
+The PostgreSQL harness collects setup garbage once before starting the first clock and keeps automatic garbage collection enabled in both timed stages. A no-op dispatch method substitutes for the external gateway without allocating a mock call history per request. Deterministic requests use the same orchestrator as production. It now initializes semantic retrieval and reasoning on first use. The synthetic profile does not establish semantic or provider latency.
