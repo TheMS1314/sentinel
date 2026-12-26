@@ -1,0 +1,10 @@
+{
+  "domain": "example.com",
+  "regulatory": {"results": [
+    {"url": "https://www.ftc.gov/synthetic-notice", "title": "Synthetic notice mentions example.com"}
+  ]},
+  "media": {"results": [
+    {"url": "https://apnews.com/synthetic-report", "highlights": ["Synthetic example.com impersonation report"]},
+    {"url": "https://apnews.com/synthetic-control", "title": "store.example.com"}
+  ]}
+}
