@@ -109,7 +109,11 @@ class AuditLogger:
             .outerjoin(
                 PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id
             )
-            .options(joinedload(TransactionRecord.decision))
+            .options(
+                joinedload(TransactionRecord.decision).load_only(
+                    DecisionRecord.verdict, DecisionRecord.human_override
+                )
+            )
             .filter(TransactionRecord.agent_id == agent_id)
         )
         if approved_only:
@@ -139,23 +143,9 @@ class AuditLogger:
             )
         return items
 
-    def budget_totals(self, agent_id, day):
-        committed, captured = (
-            self.db.query(
-                func.coalesce(func.sum(PaymentRecord.amount_paise), 0),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (
-                                PaymentRecord.state == "captured",
-                                PaymentRecord.amount_paise,
-                            ),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-            )
+    def _daily_payments(self, agent_id, day):
+        return (
+            self.db.query(PaymentRecord)
             .join(
                 TransactionRecord,
                 TransactionRecord.request_id == PaymentRecord.request_id,
@@ -173,16 +163,35 @@ class AuditLogger:
                     ),
                 ),
             )
+        )
+
+    def budget_totals(self, agent_id, day):
+        committed, captured = (
+            self._daily_payments(agent_id, day)
+            .with_entities(
+                func.coalesce(func.sum(PaymentRecord.amount_paise), 0),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                PaymentRecord.state == "captured",
+                                PaymentRecord.amount_paise,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+            )
             .one()
         )
         return int(committed), int(captured)
 
     def evaluation_context(self, request, policy):
         timestamp = utc_timestamp(request.requested_at_iso)
-        committed, _ = self.budget_totals(
-            request.agent_id, timestamp.date().isoformat()
-        )
-        count = (
+        # Count every attempt, including blocks, independently of financial
+        # exposure. Both aggregates share a snapshot and one database round trip.
+        attempts = (
             self.db.query(func.count(TransactionRecord.id))
             .filter(
                 TransactionRecord.agent_id == request.agent_id,
@@ -192,7 +201,15 @@ class AuditLogger:
                 ).isoformat(),
                 TransactionRecord.requested_at_iso <= timestamp.isoformat(),
             )
-            .scalar()
+            .correlate(None)
+            .scalar_subquery()
+        )
+        committed, count = (
+            self._daily_payments(request.agent_id, timestamp.date().isoformat())
+            .with_entities(
+                func.coalesce(func.sum(PaymentRecord.amount_paise), 0), attempts
+            )
+            .one()
         )
         history = self.get_recent_transactions_for_agent(
             request.agent_id,
@@ -200,4 +217,4 @@ class AuditLogger:
             before=timestamp.isoformat(),
             approved_only=True,
         )
-        return history, committed, int(count)
+        return history, int(committed), int(count)

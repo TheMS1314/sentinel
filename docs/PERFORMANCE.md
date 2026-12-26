@@ -1,0 +1,36 @@
+# Performance and shared-budget checks
+
+Run these checks with synthetic data on a dedicated test machine. Record the commit, PostgreSQL version, CPU and memory limits, storage, database pool settings, worker count and competing workloads. Use the same settings for comparisons. Never point the tests at a shared installation. Test fixtures write data and leave synthetic reservations.
+
+## PostgreSQL authorization
+
+Use the backend development dependencies and an empty, disposable PostgreSQL database whose name ends in `_test`. Set `SENTINEL_TEST_DATABASE_URL` using test-only credentials. Run from the repository root. Without PostgreSQL the workload is skipped.
+
+```sh
+SENTINEL_PERFORMANCE_PROFILE=short python -m pytest -q -s backend/tests/test_performance.py::test_paced_shared_budget --timeout=180
+```
+
+| Profile | Steady at 20/s | Burst at 100/s | Scheduled | Shared limit, paise |
+| --- | ---: | ---: | ---: | ---: |
+| smoke (default) | 2 s | 1 s | 140 | 90 |
+| short | 30 s | 5 s | 1,100 | 850 |
+| pilot | 1,800 s | 60 s | 42,000 | 39,000 |
+
+For the long rehearsal use `SENTINEL_PERFORMANCE_PROFILE=pilot` with `--timeout=2400`. Use a fresh database for each run. Avoid crossing UTC hour boundaries, which intentionally trigger clock checks. Reserve the full run for a machine that can first sustain the short profile.
+
+Four synthetic agents in three teams share one organization. One-paise grocery requests make the organization cap bind halfway through the burst if every arrival is served. Test policies raise only their own velocity ceiling. The workload exercises actual authorization, organization locking, audit writes, reservation and ledger triggers. Dispatch is mocked. It excludes ingress, external providers, Redis, authentication middleware, semantic reasoning and capture history. A hard cap check is not evidence of provider throughput.
+
+The test compares the approved IDs with the payment and transfer IDs, checks debit and credit accounts, amounts, persisted decision counts and budget consumption. Missed arrivals never consume capacity. If completed requests do not reach the limit, the timed run cannot establish behavior at exhaustion. The separate 100-attempt last-reservation test in test_budgets.py checks that race.
+
+## Reading the two SENTINEL_LOAD lines
+
+- The driver schedules arrivals independently of prior completions. It allows eight outstanding tasks (two for the PostgreSQL smoke profile on shared runners), drops arrivals when saturated or a full slot late, and never retries. Each stage drains before the next starts.
+- Scheduled latency includes scheduling delay. Service latency starts at worker entry. Start lag includes all started requests. Latencies use nearest-rank p50, p95 and p99 in milliseconds for completed decisions. Read them alongside dropped and failed counts. Empty distributions have null percentiles.
+- Decisions per second includes drain time and counts only valid APPROVE, HOLD and BLOCK decisions. Reported elapsed time is at least the offered window. Dropped means the generator never submitted the request. Failed includes exceptions, invalid responses and dependency or rate-limit rejections.
+- The stage target requires every scheduled arrival to return a valid decision and scheduled p95 strictly below 250 ms. Both pilot stages must meet it. Short and smoke runs enforce accounting correctness and report missed targets without treating shared-runner speed as a release guarantee. Inspect the verdict mix to catch unexpected early exits.
+
+## HTTP and dependency drills
+
+The isolated Compose acceptance script preserves its 24-request concurrent HTTP sample and adds paced hard-cap checks at 20/s for two seconds and 100/s for one second. These use the local reverse proxy, application replicas, authentication and shared quotas. Every decision must be BLOCK. HTTP 429 and 503 are counted separately and prevent a passing performance result. Unexpected failures or no decisions fail the smoke check. See the http_hard_cap entries in the container acceptance artifact.
+
+The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.

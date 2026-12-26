@@ -169,6 +169,8 @@ The Kubernetes bundle now references a platform-managed GatewayClass and emits G
 
 ## Integrated rollout
 
+See [performance checks](docs/PERFORMANCE.md) for paced PostgreSQL and HTTP workloads and how to interpret missed arrivals.
+
 See the [offline recovery drill](docs/RECOVERY.md) for backup verification, outage checks and cutover decisions.
 
 Read [Shadow Mode](docs/SHADOW.md), [team isolation](docs/ORGANIZATIONS.md), [shared budgets](docs/BUDGETS.md), [the Python SDK](sdk/python/README.md), [independent review](docs/APPROVALS.md), [notification delivery](docs/APPROVAL_EVENTS.md) and [financial reconciliation](docs/FINANCE.md) together. The current database revision is `0015_delivery_receipts`. Drain old API and worker processes, back up the database, run the complete migration chain and reapply runtime grants before admitting traffic. Never run mixed writer versions.

@@ -9,7 +9,6 @@ import base64
 import json
 import os
 from pathlib import Path
-import statistics
 import sys
 import subprocess
 import time
@@ -20,6 +19,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from app.schema_version import SCHEMA_REVISION
+from app.loadtest.paced import measure, percentiles
 
 if os.environ.get("SENTINEL_ACCEPTANCE") != "1" or not os.environ.get(
     "COMPOSE_PROJECT_NAME", ""
@@ -247,8 +247,7 @@ report["timings"]["http_mock"] = {
     "failed": sum(s != 200 for s, _ in results),
     "elapsed_seconds": round(elapsed, 3),
     "throughput_per_second": round(len(results) / elapsed, 2),
-    "p50_ms": round(statistics.median(latencies), 2),
-    "p95_ms": round(latencies[int(0.95 * (len(latencies) - 1))], 2),
+    **percentiles(latencies),
 }
 check("http_concurrency", all(s == 200 for s, _ in results))
 
@@ -835,6 +834,27 @@ def tenant_acceptance():
 
 
 tenant_acceptance()
+
+
+def paced_http(i):
+    # Deterministic hard cap. No supplier, payment dispatch or shared-budget claim.
+    status, result = http("/api/transactions/evaluate", dict(purchase(), amount=1001))
+    if status in (429, 503):
+        return "throttled" if status == 429 else "unavailable"
+    if status == 200 and result.get("verdict") == "BLOCK":
+        return "BLOCK"
+    return "invalid"
+
+
+for stage, rate, seconds in [("steady", 20, 2), ("burst", 100, 1)]:
+    metrics = measure(paced_http, rate=rate, seconds=seconds)
+    report["timings"]["http_hard_cap_" + stage] = metrics
+    # Shared CI has no capacity SLA. Wrong decisions or unexpected failures fail CI.
+    check(
+        "paced_hard_cap_" + stage,
+        metrics["decisions"] > 0
+        and set(metrics["outcomes"]) <= {"BLOCK", "throttled", "unavailable"},
+    )
 report["images"] = compose("images", "--format", "json").decode()
 artifacts = ROOT / "artifacts"
 artifacts.mkdir(exist_ok=True)
