@@ -3,6 +3,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
+from multiprocessing import get_context
 from threading import BoundedSemaphore
 from time import perf_counter, sleep
 
@@ -43,7 +44,61 @@ def summarize(samples, offered, seconds, elapsed):
     )
 
 
-def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False):
+def _clock(rate, seconds, slots, stop_on_drop):
+    start = perf_counter()
+    late = saturated = 0
+    first_drop = None
+    for i in range(rate * seconds):
+        due = start + i / rate
+        wait = due - perf_counter()
+        if wait > 0:
+            sleep(wait)
+        lag = perf_counter() - due
+        if lag >= 1 / rate:
+            late += 1
+        elif not slots.acquire(False):
+            saturated += 1
+        else:
+            yield i, due
+            continue
+        if first_drop is None:
+            first_drop = dict(index=i, lag_ms=round(lag * 1000, 3))
+            if stop_on_drop:
+                break
+    yield None, (start, late, saturated, first_drop)
+
+
+def _send_clock(sender, *args):
+    with sender:
+        for message in _clock(*args):
+            sender.send(message)
+
+
+def _isolated_clock(*args):
+    # Spawn without inheriting DB sockets. A slot covers IPC, queueing and work.
+    ctx = get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_send_clock, args=(sender, *args), daemon=True)
+    with receiver, sender:
+        process.start()
+        sender.close()
+        try:
+            while True:
+                message = receiver.recv()
+                yield message
+                if message[0] is None:
+                    break
+            process.join()
+            if process.exitcode:
+                raise RuntimeError("Load clock failed")
+        finally:
+            if process.is_alive():
+                process.terminate()
+            process.join()
+            process.close()
+
+
+def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False, isolated=False):
     """The caller supplies an isolated operation. No retries or unbounded backlog."""
     if (
         any(
@@ -53,12 +108,14 @@ def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False):
         or rate * seconds > 36000
     ):
         raise ValueError("Invalid load profile")
-    slots = BoundedSemaphore(workers)
+    slots = (
+        get_context("spawn").BoundedSemaphore(workers)
+        if isolated
+        else BoundedSemaphore(workers)
+    )
     # Retain compact measurements, not every completed Future and its locks.
     pending = []
     samples = []
-    late = saturated = 0
-    first_drop = None
 
     def invoke(i, due):
         try:
@@ -83,36 +140,25 @@ def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False):
             slots.release()
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        start = perf_counter()
-        for i in range(rate * seconds):
-            due = start + i / rate
-            wait = due - perf_counter()
-            if wait > 0:
-                sleep(wait)
-            # Never generate a catch-up burst after the driver stalls.
-            lag = perf_counter() - due
-            if lag >= 1 / rate:
-                late += 1
-            elif not slots.acquire(blocking=False):
-                saturated += 1
-            else:
-                pending.append(pool.submit(invoke, i, due))
-                if len(pending) >= 2 * workers:
-                    active = []
-                    for task in pending:
-                        if task.done():
-                            samples.append(task.result())
-                        else:
-                            active.append(task)
-                    pending = active
+        clock = _isolated_clock if isolated else _clock
+        for i, value in clock(rate, seconds, slots, stop_on_drop):
+            if i is None:
+                start, late, saturated, first_drop = value
                 continue
-            if first_drop is None:
-                first_drop = dict(index=i, lag_ms=round(lag * 1000, 3))
-                if stop_on_drop:
-                    reason = "late" if late else "saturated"
-                    raise AssertionError(
-                        f"Missed arrival {i} at {rate}/s ({reason}, lag {lag * 1000:.3f} ms)"
-                    )
+            pending.append(pool.submit(invoke, i, value))
+            if len(pending) >= 2 * workers:
+                active = []
+                for task in pending:
+                    if task.done():
+                        samples.append(task.result())
+                    else:
+                        active.append(task)
+                pending = active
+        if first_drop and stop_on_drop:
+            reason = "late" if late else "saturated"
+            raise AssertionError(
+                f"Missed arrival {first_drop['index']} at {rate}/s ({reason}, lag {first_drop['lag_ms']:.3f} ms)"
+            )
         samples.extend(f.result() for f in pending)
         remaining = start + seconds - perf_counter()
         if remaining > 0:
@@ -122,6 +168,7 @@ def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False):
         rate=rate,
         seconds=seconds,
         workers=workers,
+        isolated_clock=isolated,
         dropped_late=late,
         dropped_saturated=saturated,
         first_drop=first_drop,
