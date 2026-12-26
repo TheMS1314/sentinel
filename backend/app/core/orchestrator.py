@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, fields, dataclass
 from datetime import datetime, timezone, timedelta
+from functools import cached_property
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import update, text
 from app.models.policy import AgentPolicy, TransactionRequest, Decision
@@ -64,11 +65,17 @@ class SentinelOrchestrator:
         self.db = db
         self.audit = AuditLogger(db)
         self.rule_engine = RuleEngine()
-        self.retriever = CaseRetriever()
-        self.reasoner = LLMReasoner(case_retriever=self.retriever)
         self.gateway = RazorpayGateway()
         self.behavioral_baseline = BehavioralBaseline()
         self.risk_scorer = RiskScorer(self.behavioral_baseline)
+
+    @cached_property
+    def retriever(self):
+        return CaseRetriever()
+
+    @cached_property
+    def reasoner(self):
+        return LLMReasoner(case_retriever=self.retriever)
 
     def _refresh_case_index(self, agent_id, policy, request):
         # Rebuild a bounded index with durable policy/goal scoping. No cross-replica

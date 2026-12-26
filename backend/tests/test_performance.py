@@ -1,10 +1,12 @@
 """PostgreSQL shared-budget workload. No network or payment dispatch."""
 
+import gc
 import json
 import os
 import pytest
 from sqlalchemy.exc import OperationalError, TimeoutError
 from app.core.budgets import totals, month_now
+from app.core.orchestrator import SentinelOrchestrator
 from app.loadtest.paced import measure, percentiles, summarize
 from app.models.db import (
     SessionLocal,
@@ -58,12 +60,16 @@ def test_paced_shared_budget(estate):
     db.commit()
     config = plan(estate, organization=cap)
 
+    class LocalWorker(SentinelOrchestrator):
+        def dispatch_payment(self, request_id):
+            pass
+
     def submit(i):
         policy = policies[i % len(policies)]
         with SessionLocal() as session:
             try:
                 return (
-                    evaluator(session)
+                    LocalWorker(session)
                     .evaluate_transaction(policy, request(policy, amount=0.01))
                     .verdict
                 )
@@ -76,6 +82,8 @@ def test_paced_shared_budget(estate):
             except TimeoutError:
                 return "pool_timeout"
 
+    # Collect setup garbage once. Automatic collection stays enabled throughout.
+    gc.collect()
     reports = {}
     for label, rate, seconds in [("steady", 20, steady), ("burst", 100, burst)]:
         reports[label] = measure(
@@ -259,3 +267,20 @@ def test_completed_tasks_are_counted_once(monkeypatch):
     )
     assert result["outcomes"] == {"APPROVE": 4, "BLOCK": 3}
     assert result["dropped"] == 0
+
+
+def test_deterministic_approval_skips_semantic_initialization(estate, monkeypatch):
+    from app.core import orchestrator
+
+    db, _, _, policies = estate
+    plan(estate)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Deterministic approval should skip retrieval and inference setup")
+
+    monkeypatch.setattr(orchestrator, "CaseRetriever", unexpected)
+    monkeypatch.setattr(orchestrator, "LLMReasoner", unexpected)
+    assert (
+        evaluator(db).evaluate_transaction(policies[0], request(policies[0])).verdict
+        == "APPROVE"
+    )
