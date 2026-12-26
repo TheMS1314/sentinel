@@ -6,6 +6,8 @@ Sentinel evaluates proposed agent purchases against an owner-configured policy, 
 
 [Merchant research with Exa](docs/MERCHANT_RESEARCH.md) includes optional commands for finding regulator notices and comparing them with media leads across refreshes. A human checks each lead. Search results never enter the payment decision flow automatically. The [optional scheduled monitor](docs/MERCHANT_RESEARCH.md#schedule-owner-scoped-review) matches domains to active owner records and saves review history.
 
+[Dual-model review](docs/DUAL_REVIEW.md) compares independent OpenAI and Anthropic assessments of recorded risk signals under per-review and monthly spending limits. It is opt-in and has no payment authority.
+
 ## Decision flow
 
 ```mermaid
