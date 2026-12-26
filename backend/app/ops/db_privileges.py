@@ -123,9 +123,9 @@ def provision(engine, role, password):
                     )
                 )
             cursor.execute(
-                sql.SQL("GRANT SELECT ON public.ledger_transfers TO {}").format(
-                    sql.Identifier(role)
-                )
+                sql.SQL(
+                    "GRANT SELECT ON public.ledger_transfers, public.payment_exposure, public.attempt_minutes TO {}"
+                ).format(sql.Identifier(role))
             )
             for table in TABLES:
                 cursor.execute(
@@ -195,6 +195,21 @@ def validate(db):
         """)
     ).scalar_one():
         raise RuntimeError("Runtime finance grants missing. Reapply database grants")
+    if db.execute(
+        text("""
+        SELECT NOT has_table_privilege(current_user,'public.attempt_minutes','SELECT')
+            OR has_table_privilege(current_user,'public.attempt_minutes','DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege(current_user,'public.attempt_minutes','INSERT,UPDATE')
+            OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.transactions'::regclass
+              AND tgname='attempt_minutes_change' AND tgenabled IN ('O','A'))
+            OR NOT has_table_privilege(current_user,'public.payment_exposure','SELECT')
+            OR has_table_privilege(current_user,'public.payment_exposure','DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege(current_user,'public.payment_exposure','INSERT,UPDATE')
+            OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.payments'::regclass
+              AND tgname='payment_exposure_change' AND tgenabled IN ('O','A'))
+    """)
+    ).scalar_one():
+        raise RuntimeError("Unsafe payment exposure grants or missing trigger")
     triggers = db.execute(
         text("""
         SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A') AND
@@ -266,6 +281,8 @@ def validate_tenant_reads(db):
     protected = {
         "finance_scan",
         "ledger_transfers",
+        "payment_exposure",
+        "attempt_minutes",
         "delivery_receipts",
         "settlement_lines",
         "approval_deliveries",

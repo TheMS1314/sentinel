@@ -177,7 +177,7 @@ See [performance checks](docs/PERFORMANCE.md) for paced PostgreSQL and HTTP work
 
 See the [offline recovery drill](docs/RECOVERY.md) for backup verification, outage checks and cutover decisions.
 
-Read [Shadow Mode](docs/SHADOW.md), [team isolation](docs/ORGANIZATIONS.md), [shared budgets](docs/BUDGETS.md), [the Python SDK](sdk/python/README.md), [independent review](docs/APPROVALS.md), [notification delivery](docs/APPROVAL_EVENTS.md) and [financial reconciliation](docs/FINANCE.md) together. The current database revision is `0015_delivery_receipts`. Drain old API and worker processes, back up the database, run the complete migration chain and reapply runtime grants before admitting traffic. Never run mixed writer versions.
+Read [Shadow Mode](docs/SHADOW.md), [team isolation](docs/ORGANIZATIONS.md), [shared budgets](docs/BUDGETS.md), [the Python SDK](sdk/python/README.md), [independent review](docs/APPROVALS.md), [notification delivery](docs/APPROVAL_EVENTS.md) and [financial reconciliation](docs/FINANCE.md) together. The current database revision is `0016_payment_exposure`. Drain old API and worker processes, back up the database, run the complete migration chain and reapply runtime grants before admitting traffic. Never run mixed writer versions.
 
 - Before rollout, check both bootstrap configuration and the registry for reserved identities `internal`, `legacy`, `system` and `privileged-operator`. Replace any such credentials under new subjects and maintain a separate active permanent administrator. Reserved subjects cannot sign in.
 - Scope changes issue a replacement key, invalidate prior sessions and retain the original expiry. Save the new credential when issued. A revoked credential requires explicit rotation before a scope change.

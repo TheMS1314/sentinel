@@ -3,6 +3,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
+import os
 from multiprocessing import get_context
 from threading import BoundedSemaphore
 from time import perf_counter, sleep
@@ -44,14 +45,21 @@ def summarize(samples, offered, seconds, elapsed):
     )
 
 
-def _clock(rate, seconds, slots, stop_on_drop):
+def _clock(rate, seconds, slots, stop_on_drop, *, dedicated=False):
     start = perf_counter()
     late = saturated = 0
     first_drop = None
     for i in range(rate * seconds):
         due = start + i / rate
         wait = due - perf_counter()
-        if wait > 0:
+        # An explicitly dedicated clock can poll during the last 10 ms.
+        # Dispatch never precedes the deadline. Late arrivals still count.
+        if dedicated:
+            if wait > 0.010:
+                sleep(wait - 0.010)
+            while perf_counter() < due:
+                pass
+        elif wait > 0:
             sleep(wait)
         lag = perf_counter() - due
         if lag >= 1 / rate:
@@ -69,8 +77,11 @@ def _clock(rate, seconds, slots, stop_on_drop):
 
 
 def _send_clock(sender, *args):
+    cpu = os.getenv("SENTINEL_LOAD_CLOCK_CPU")
+    if cpu is not None:
+        os.sched_setaffinity(0, {int(cpu)})
     with sender:
-        for message in _clock(*args):
+        for message in _clock(*args, dedicated=cpu is not None):
             sender.send(message)
 
 

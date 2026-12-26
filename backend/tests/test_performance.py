@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy.exc import OperationalError, TimeoutError
 from app.core.budgets import totals, month_now
 from app.core.orchestrator import SentinelOrchestrator
+from app.core.startup_heap import startup_heap
 from app.loadtest.paced import measure, percentiles, summarize
 from app.models.db import (
     SessionLocal,
@@ -42,10 +43,16 @@ def test_limits(rate, seconds, workers):
         measure(None, rate=rate, seconds=seconds, workers=workers)
 
 
+@pytest.fixture
+def worker_heap(estate):
+    with startup_heap() as enabled:
+        yield enabled
+
+
 @pytest.mark.skipif(
     engine.dialect.name != "postgresql", reason="Requires disposable PostgreSQL"
 )
-def test_paced_shared_budget(estate):
+def test_paced_shared_budget(worker_heap, estate):
     db, org, teams, policies = estate
     profile = os.getenv("SENTINEL_PERFORMANCE_PROFILE", "smoke")
     steady, burst = {
@@ -100,6 +107,8 @@ def test_paced_shared_budget(estate):
             stop_on_drop=profile == "pilot"
             and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
+        reports[label]["startup_objects_frozen"] = worker_heap
+        reports[label]["clock_cpu"] = os.getenv("SENTINEL_LOAD_CLOCK_CPU")
         print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
     ids = db.query(TransactionRecord.request_id).filter(
         TransactionRecord.agent_id.in_([p.agent_id for p in policies])
@@ -121,11 +130,10 @@ def test_paced_shared_budget(estate):
         r.amount_paise == 1 and r.debit == "reserved" and r.credit == "available"
         for r in entries
     )
-    assert (
-        totals(db, org, month_now(db), config["teams"])["organization"]
-        == len(approved)
-        <= cap
-    )
+    month = month_now(db)
+    raw = totals(db, org, month, config["teams"])
+    assert raw == totals(db, org, month, config["teams"], projected=True)
+    assert raw["organization"] == len(approved) <= cap
     assert ids.count() == sum(r["decisions"] for r in reports.values())
     completed = sum(r["decisions"] for r in reports.values())
     assert all(r["failed"] == 0 and r["decisions"] > 0 for r in reports.values()), (
@@ -317,3 +325,107 @@ def test_isolated_clock_bounds_queued_work_during_parent_pause(monkeypatch):
     )
     assert result["start_lag"]["p95_ms"] >= 1000
     assert not result["meets_target"]
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL exposure")
+def test_pending_context_avoids_history_scan(estate):
+    from sqlalchemy import event
+    from app.core.audit_logger import AuditLogger
+
+    db, _, _, policies = estate
+    plan(estate)
+    policy = policies[0]
+    worker = evaluator(db)
+    for amount in (2.29, 3.50):
+        assert (
+            worker.evaluate_transaction(policy, request(policy, amount=amount)).verdict
+            == "APPROVE"
+        )
+
+    statements = []
+    conn = db.connection()
+
+    def collect(conn, cursor, statement, *args):
+        statements.append(statement.lower())
+
+    event.listen(conn, "before_cursor_execute", collect)
+    try:
+        assert AuditLogger(db).evaluation_context(request(policy), policy) == (
+            [],
+            579,
+            2,
+        )
+    finally:
+        event.remove(conn, "before_cursor_execute", collect)
+    assert len(statements) == 1
+    assert "payment_exposure" in statements[0] and "payments" not in statements[0]
+
+
+@pytest.mark.parametrize("minutes", [1, 2, 17, 1440])
+def test_velocity_exact_boundaries_and_rollback(estate, minutes):
+    from datetime import datetime, timedelta, timezone
+    from app.core.audit_logger import AuditLogger
+
+    db, _, _, policies = estate
+    policy = policies[0]
+    policy.velocity.window_minutes = minutes
+    audit = AuditLogger(db)
+    end = datetime(2026, 1, 1, 0, 0, 30, 123456, tzinfo=timezone.utc)
+    start = end - timedelta(minutes=minutes)
+    tick = timedelta(microseconds=1)
+    events = [
+        start - tick,
+        start,
+        start + tick,
+        start + timedelta(seconds=40),
+        end - tick,
+        end,
+        end + tick,
+    ]
+
+    def at(policy, stamp):
+        return request(
+            policy, requested_at_iso=stamp.isoformat(), requested_at_hour=stamp.hour
+        )
+
+    for stamp in reversed(events):
+        audit.log_transaction(at(policy, stamp))
+    audit.log_transaction(at(policies[1], end))
+    probe = at(policy, end)
+    assert audit.evaluation_context(probe, policy) == ([], 0, 5)
+    db.query(TransactionRecord).filter_by(agent_id=policy.agent_id).delete()
+    assert audit.evaluation_context(probe, policy) == ([], 0, 0)
+    db.rollback()
+    assert audit.evaluation_context(probe, policy) == ([], 0, 0)
+
+
+def test_heap_tuning_restores_process_state(monkeypatch):
+    actions = []
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: 0)
+    for name in ("collect", "freeze", "unfreeze"):
+        monkeypatch.setattr(gc, name, lambda action=name: actions.append(action))
+    monkeypatch.delenv("SENTINEL_FREEZE_STARTUP_HEAP", raising=False)
+    with startup_heap():
+        assert not actions
+    monkeypatch.setenv("SENTINEL_FREEZE_STARTUP_HEAP", "1")
+    with pytest.raises(RuntimeError):
+        with startup_heap():
+            assert actions == ["collect", "freeze"]
+            raise RuntimeError("worker failed")
+    assert actions == ["collect", "freeze", "unfreeze"]
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: 5)
+    with startup_heap() as enabled:
+        assert enabled
+    assert actions[3:] == ["collect", "freeze"]
+
+
+def test_optional_clock_affinity(monkeypatch):
+    from app.loadtest import paced
+    from unittest.mock import MagicMock
+
+    affinity = MagicMock()
+    monkeypatch.setattr(os, "sched_setaffinity", affinity, raising=False)
+    monkeypatch.setenv("SENTINEL_LOAD_CLOCK_CPU", "4")
+    monkeypatch.setattr(paced, "_clock", lambda **kwargs: iter(()))
+    paced._send_clock(MagicMock())
+    affinity.assert_called_once_with(0, {4})

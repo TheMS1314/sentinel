@@ -1,0 +1,57 @@
+name: Authorization capacity pilot
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+concurrency:
+  group: authorization-pilot-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  pilot:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body, '[run-pilot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    env:
+      SENTINEL_TEST_DATABASE_URL: postgresql:///pilot_test
+      SENTINEL_PERFORMANCE_PROFILE: pilot
+      SENTINEL_FREEZE_STARTUP_HEAP: '1'
+      SENTINEL_LOAD_CLOCK_CPU: '3'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: pip install -r backend/requirements-dev.txt
+      - name: Start a private PostgreSQL 16 cluster
+        run: |
+          export PGHOST="$RUNNER_TEMP/sentinel-pg"
+          echo "PGHOST=$PGHOST" >> "$GITHUB_ENV"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          postgres --version
+          nproc
+          initdb -D "$PGHOST" -A trust
+          taskset -c 0-2 pg_ctl -D "$PGHOST" -o "-k $PGHOST -h ''" -l "$RUNNER_TEMP/postgres.log" start
+          createdb pilot_test
+          cd backend
+          SENTINEL_DATABASE_URL="$SENTINEL_TEST_DATABASE_URL" python -m alembic upgrade head
+      - name: Check 36000 steady and 6000 burst arrivals
+        shell: bash
+        run: |
+          taskset -c 0-2 python -m pytest -qs backend/tests/test_performance.py::test_paced_shared_budget --timeout=2400 | tee "$RUNNER_TEMP/pilot.log"
+      - name: Report measurements
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/pilot.log"; then
+            grep '^SENTINEL_LOAD ' "$RUNNER_TEMP/pilot.log" >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          if test -f "$PGHOST/postmaster.pid"; then
+            pg_ctl -D "$PGHOST" stop
+          fi

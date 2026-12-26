@@ -11,6 +11,8 @@ from app.models.db import (
     PolicyRecord,
     TransactionRecord,
     PaymentRecord,
+    payment_exposure,
+    use_payment_exposure,
     Team,
 )
 
@@ -55,7 +57,7 @@ def month_now(db):
     return processing_time(db).astimezone(timezone.utc).strftime("%Y-%m")
 
 
-def totals(db, org, month, teams):
+def totals(db, org, month, teams, *, projected=False):
     """Count open exposure even across rollover. Captures stay in the reservation month."""
     # A policy revision must never multiply spend. Agent ownership is immutable.
     owners = (
@@ -65,29 +67,42 @@ def totals(db, org, month, teams):
         .distinct()
         .subquery()
     )
-    day = func.coalesce(PaymentRecord.budget_day, TransactionRecord.requested_at_iso)
-    rows = (
-        db.query(
-            owners.c.owner_human_id,
-            owners.c.agent_id,
-            func.sum(PaymentRecord.amount_paise),
-        )
-        .select_from(PaymentRecord)
-        .join(
-            TransactionRecord, TransactionRecord.request_id == PaymentRecord.request_id
-        )
-        .join(owners, owners.c.agent_id == TransactionRecord.agent_id)
-        .filter(
-            or_(
-                PaymentRecord.state.in_(
-                    ("pending", "processing", "unknown", "created")
-                ),
-                PaymentRecord.state.in_(("captured", "mock"))
-                & day.startswith(month + "-"),
+    if projected and use_payment_exposure(db):
+        source = payment_exposure.c
+        day = source.budget_day
+        rows = (
+            db.query(
+                owners.c.owner_human_id,
+                owners.c.agent_id,
+                func.sum(source.amount_paise),
             )
+            .select_from(payment_exposure)
+            .join(owners, owners.c.agent_id == source.agent_id)
         )
-        .group_by(owners.c.owner_human_id, owners.c.agent_id)
-    )
+    else:
+        source = PaymentRecord
+        day = func.coalesce(
+            PaymentRecord.budget_day, TransactionRecord.requested_at_iso
+        )
+        rows = (
+            db.query(
+                owners.c.owner_human_id,
+                owners.c.agent_id,
+                func.sum(source.amount_paise),
+            )
+            .select_from(PaymentRecord)
+            .join(
+                TransactionRecord,
+                TransactionRecord.request_id == PaymentRecord.request_id,
+            )
+            .join(owners, owners.c.agent_id == TransactionRecord.agent_id)
+        )
+    rows = rows.filter(
+        or_(
+            source.state.in_(("pending", "processing", "unknown", "created")),
+            source.state.in_(("captured", "mock")) & day.startswith(month + "-"),
+        )
+    ).group_by(owners.c.owner_human_id, owners.c.agent_id)
     result = {
         "organization": 0,
         "departments": Counter(),
@@ -121,7 +136,7 @@ def shared_check(db, org, policy, request, actor, *, journal, plan):
     team = limits["teams"][team_id]
     department = team["department"]
     month = utc_timestamp(request.requested_at_iso).strftime("%Y-%m")
-    spend = totals(db, org, month, limits["teams"])
+    spend = totals(db, org, month, limits["teams"], projected=True)
     amount = paise(request.amount)
     checks = [
         ("organization", limits["organization"], spend["organization"]),

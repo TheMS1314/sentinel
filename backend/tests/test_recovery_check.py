@@ -101,3 +101,25 @@ def test_readonly_inventory_and_findings(monkeypatch):
         )
         db.rollback()
         assert recovery.inventory(db) == before
+
+
+def test_recovery_detects_exposure_drift():
+    from sqlalchemy import text
+    from app.models.db import Base, engine
+    from test_intelligence import pending, make_policy
+
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL payment projection")
+    Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        policy = make_policy(db)
+        pending(db, policy)
+        before = recovery.findings(db)[0]["exposure_mismatch"]
+        db.execute(
+            text(
+                "UPDATE payment_exposure SET amount_paise=amount_paise+1 WHERE agent_id=:agent"
+            ),
+            {"agent": policy.agent_id},
+        )
+        assert recovery.findings(db)[0]["exposure_mismatch"] == before + 1
+        db.rollback()
