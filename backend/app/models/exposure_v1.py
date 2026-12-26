@@ -1,4 +1,4 @@
-"""Frozen daily payment projection for revision 0016. PostgreSQL only."""
+"""Frozen payment and velocity projections for revision 0016. PostgreSQL only."""
 
 import sqlalchemy as sa
 
@@ -75,4 +75,65 @@ def install(target, conn, **kwargs):
     """)
     conn.exec_driver_sql(
         "CREATE POLICY scoped_reads ON payment_exposure FOR SELECT USING (false)"
+    )
+
+
+def attempts_table(metadata):
+    attempts = sa.Table(
+        "attempt_minutes",
+        metadata,
+        sa.Column("agent_id", sa.String, primary_key=True),
+        sa.Column("minute", sa.String, primary_key=True),
+        sa.Column("attempts", sa.BigInteger, nullable=False),
+        sa.CheckConstraint("attempts >= 0"),
+    )
+    if "transactions" in metadata.tables:
+        attempts.add_is_dependent_on(metadata.tables["transactions"])
+    sa.event.listen(attempts, "after_create", install_attempts)
+    return attempts
+
+
+def install_attempts(target, conn, **kwargs):
+    if conn.dialect.name != "postgresql":
+        return
+    schema = conn.dialect.identifier_preparer.quote_identifier(
+        conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+    )
+    conn.exec_driver_sql("LOCK TABLE transactions IN SHARE ROW EXCLUSIVE MODE")
+    conn.exec_driver_sql("""
+        INSERT INTO attempt_minutes
+        SELECT agent_id,left(requested_at_iso,16),count(*) FROM transactions GROUP BY 1,2
+    """)
+    conn.exec_driver_sql(f"""
+        CREATE FUNCTION maintain_attempt_minutes() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, {schema}, pg_temp
+        AS $$
+        BEGIN
+            IF TG_OP <> 'INSERT' THEN
+                UPDATE attempt_minutes SET attempts = attempts - 1
+                  WHERE agent_id=OLD.agent_id AND minute=left(OLD.requested_at_iso,16);
+                IF NOT FOUND THEN RAISE EXCEPTION 'Missing attempt count'; END IF;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                INSERT INTO attempt_minutes VALUES (NEW.agent_id,left(NEW.requested_at_iso,16),1)
+                ON CONFLICT (agent_id,minute) DO UPDATE SET attempts=attempt_minutes.attempts+1;
+            END IF;
+            RETURN NULL;
+        END $$
+    """)
+    conn.exec_driver_sql(
+        "REVOKE ALL ON FUNCTION maintain_attempt_minutes() FROM PUBLIC"
+    )
+    conn.exec_driver_sql("""
+        CREATE TRIGGER attempt_minutes_change
+        AFTER INSERT OR DELETE OR UPDATE OF agent_id,requested_at_iso ON transactions
+        FOR EACH ROW EXECUTE FUNCTION maintain_attempt_minutes()
+    """)
+    conn.exec_driver_sql("ALTER TABLE attempt_minutes ENABLE ROW LEVEL SECURITY")
+    conn.exec_driver_sql("""
+        CREATE POLICY service_access ON attempt_minutes FOR SELECT USING
+        ((NULLIF(current_setting('sentinel.scope',true),'')::jsonb->>'role')='service')
+    """)
+    conn.exec_driver_sql(
+        "CREATE POLICY scoped_reads ON attempt_minutes FOR SELECT USING (false)"
     )

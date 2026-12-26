@@ -101,6 +101,9 @@ def test_adopts_legacy_history_without_executing_payments(migration_database):
             assert conn.exec_driver_sql(
                 "SELECT agent_id,budget_day,state,amount_paise FROM payment_exposure"
             ).one() == ("a", "2026-01-01", "unknown", 2929)
+            assert conn.exec_driver_sql(
+                "SELECT agent_id,minute,attempts FROM attempt_minutes"
+            ).one() == ("a", "2026-01-01T14:00", 1)
         assert not conn.execute(sa.text("SELECT active FROM policies")).scalar_one()
     assert "policy_snapshot" in {
         c["name"] for c in sa.inspect(engine).get_columns("decisions")
@@ -302,6 +305,10 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     )
                     assert (
                         scoped.scalar(sa.text("SELECT count(*) FROM payment_exposure"))
+                        == 0
+                    )
+                    assert (
+                        scoped.scalar(sa.text("SELECT count(*) FROM attempt_minutes"))
                         == 0
                     )
                     for model, field in [

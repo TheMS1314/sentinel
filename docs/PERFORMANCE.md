@@ -52,3 +52,17 @@ The PostgreSQL harness collects setup garbage once before starting the first clo
 The PostgreSQL workload spawns a dedicated process for each stage. Its monotonic clock schedules arrivals independently of Python garbage collection and interpreter contention in the authorization process. The child receives only timing parameters, a pipe and the semaphore. It never receives a database connection, policy or callable. Worker threads still run in the parent. The HTTP driver retains the in-process clock.
 
 An arrival reserves one of the same bounded worker slots before crossing the pipe. A worker releases it only after the operation ends. Pipe delay and time waiting for the parent count toward start lag and scheduled latency. The driver cannot build an unbounded queue or count a late arrival as a success. Reports expose the clock choice in `isolated_clock`. A host scheduling pause can still cause late drops, and busy workers can still cause saturation. Inspect both counters and all latency distributions.
+
+## Optional dedicated process settings
+
+For a long-lived CPython worker, `SENTINEL_FREEZE_STARTUP_HEAP=1` in `python -m app.server` collects and freezes the imported object graph before serving. The PostgreSQL test fixture offers the same setting before creating its workload. Automatic garbage collection remains active for new objects, including all requests. Objects in the frozen graph can retain cycles until shutdown. Use this only for dedicated processes, monitor memory and restart without the option to revert. The default is off.
+
+On Linux, set `SENTINEL_LOAD_CLOCK_CPU` to a CPU number available to the isolated PostgreSQL load clock. Reserve that logical CPU separately from the database and worker pool. The clock pins itself there and polls for the last 10 ms of each interval. At 100/s this can use a full core. It never submits before the due time and keeps the same late-drop threshold. With the variable unset the driver sleeps normally. Neither option increases the eight-worker limit or changes the offer rate. Record the CPU allocation and settings when comparing runs.
+
+For example, on a host with CPUs 0–4 and a disposable PostgreSQL instance assigned to CPUs 0–1, use the following after setting the test URL. Run the short profile first.
+
+```sh
+SENTINEL_PERFORMANCE_PROFILE=pilot SENTINEL_FREEZE_STARTUP_HEAP=1 \
+SENTINEL_LOAD_CLOCK_CPU=4 taskset -c 2,3 python -m pytest -qs \
+  backend/tests/test_performance.py::test_paced_shared_budget --timeout=2400
+```

@@ -82,6 +82,11 @@ def findings(db):
             elif delivery in {"merchant_unbound", "awaiting_receipt"}:
                 review[delivery] += 1
     for name, sql in {
+        "attempt_mismatch": """WITH expected AS (
+            SELECT agent_id,left(requested_at_iso,16) AS minute,count(*) AS attempts
+             FROM transactions GROUP BY 1,2)
+            SELECT count(*) FROM expected e FULL JOIN attempt_minutes x USING(agent_id,minute)
+            WHERE coalesce(e.attempts,0) <> coalesce(x.attempts,0)""",
         "exposure_mismatch": """WITH expected AS (
             SELECT t.agent_id, coalesce(p.budget_day,left(t.requested_at_iso,10)) AS budget_day,
                    p.state, sum(p.amount_paise) AS amount_paise

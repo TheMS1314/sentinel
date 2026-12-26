@@ -501,11 +501,11 @@ class ApprovalDelivery(Base):
 
 
 from app.models.ledger_v1 import tables as ledger_tables
-from app.models.exposure_v1 import table as exposure_table
+from app.models.exposure_v1 import table as exposure_table, attempts_table
 
-payment_exposure = exposure_table(
-    Base.metadata if engine.dialect.name == "postgresql" else MetaData()
-)
+_pg_metadata = Base.metadata if engine.dialect.name == "postgresql" else MetaData()
+payment_exposure = exposure_table(_pg_metadata)
+attempt_minutes = attempts_table(_pg_metadata)
 
 _lines, _journal = ledger_tables(Base.metadata)
 

@@ -23,6 +23,7 @@ from app.models.db import (
     DecisionRecord,
     PaymentRecord,
     payment_exposure,
+    attempt_minutes,
     use_payment_exposure,
 )
 from app.models.policy import TransactionRequest, Decision, HistoryItem
@@ -191,23 +192,46 @@ class AuditLogger:
         )
         return int(committed), int(captured)
 
-    def evaluation_context(self, request, policy):
-        timestamp = utc_timestamp(request.requested_at_iso)
-        # Count every attempt, including blocks, independently of financial
-        # exposure. Both aggregates share a snapshot and one database round trip.
-        attempts = (
-            self.db.query(func.count())
+    def _attempt_count(self, agent_id, start, end):
+        # Both endpoints are inclusive. Only summarize whole interior minutes.
+        event = TransactionRecord.requested_at_iso
+
+        def count(*interval):
+            return (
+                self.db.query(func.count())
+                .filter(TransactionRecord.agent_id == agent_id, *interval)
+                .correlate(None)
+                .scalar_subquery()
+            )
+
+        lower, upper = start.isoformat(), end.isoformat()
+        if not use_payment_exposure(self.db) or upper[:16] == lower[:16]:
+            return count(event >= lower, event <= upper)
+        first_full = (start + timedelta(minutes=1)).isoformat()[:16]
+        last_partial = upper[:16]
+        minutes = attempt_minutes.c
+        middle = (
+            self.db.query(func.coalesce(func.sum(minutes.attempts), 0))
             .filter(
-                TransactionRecord.agent_id == request.agent_id,
-                TransactionRecord.requested_at_iso
-                >= (
-                    timestamp - timedelta(minutes=policy.velocity.window_minutes)
-                ).isoformat(),
-                TransactionRecord.requested_at_iso <= timestamp.isoformat(),
+                minutes.agent_id == agent_id,
+                minutes.minute >= first_full,
+                minutes.minute < last_partial,
             )
             .correlate(None)
             .scalar_subquery()
         )
+        return (
+            count(event >= lower, event < first_full)
+            + middle
+            + count(event >= last_partial, event <= upper)
+        )
+
+    def evaluation_context(self, request, policy):
+        timestamp = utc_timestamp(request.requested_at_iso)
+        # Count every attempt, including blocks, independently of financial
+        # exposure. Both aggregates share a snapshot and one database round trip.
+        start = timestamp - timedelta(minutes=policy.velocity.window_minutes)
+        attempts = self._attempt_count(request.agent_id, start, timestamp)
         day = timestamp.date().isoformat()
         if use_payment_exposure(self.db):
             exposure = payment_exposure.c
