@@ -44,9 +44,9 @@ def test_limits(rate, seconds, workers):
 
 
 @pytest.fixture
-def worker_heap():
-    with startup_heap():
-        yield
+def worker_heap(estate):
+    with startup_heap() as enabled:
+        yield enabled
 
 
 @pytest.mark.skipif(
@@ -107,7 +107,7 @@ def test_paced_shared_budget(worker_heap, estate):
             stop_on_drop=profile == "pilot"
             and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
-        reports[label]["startup_objects_frozen"] = bool(gc.get_freeze_count())
+        reports[label]["startup_objects_frozen"] = worker_heap
         reports[label]["clock_cpu"] = os.getenv("SENTINEL_LOAD_CLOCK_CPU")
         print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
     ids = db.query(TransactionRecord.request_id).filter(
@@ -414,9 +414,9 @@ def test_heap_tuning_restores_process_state(monkeypatch):
             raise RuntimeError("worker failed")
     assert actions == ["collect", "freeze", "unfreeze"]
     monkeypatch.setattr(gc, "get_freeze_count", lambda: 5)
-    with startup_heap():
-        pass
-    assert len(actions) == 3
+    with startup_heap() as enabled:
+        assert enabled
+    assert actions[3:] == ["collect", "freeze"]
 
 
 def test_optional_clock_affinity(monkeypatch):

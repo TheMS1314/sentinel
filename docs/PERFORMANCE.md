@@ -66,3 +66,5 @@ SENTINEL_PERFORMANCE_PROFILE=pilot SENTINEL_FREEZE_STARTUP_HEAP=1 \
 SENTINEL_LOAD_CLOCK_CPU=4 taskset -c 2,3 python -m pytest -qs \
   backend/tests/test_performance.py::test_paced_shared_budget --timeout=2400
 ```
+
+The **Authorization capacity pilot** workflow runs on manual dispatch or when an in-repository pull request includes `[run-pilot]` in its description at opening or synchronization. It requires a four-CPU Linux runner with PostgreSQL 16. It creates a fresh socket-only database, applies migrations, runs with startup freezing enabled, and assigns CPUs 0–2 to PostgreSQL and authorization, with CPU 3 for the clock. Read the stage lines in the job summary and the accounting assertions in the test log. A manual dispatch near the beginning of a UTC hour avoids crossing the hour boundary.
