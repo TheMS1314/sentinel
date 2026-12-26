@@ -50,3 +50,32 @@ The first report lists two new URLs. The second has none. Both require manual re
 Each refresh sends up to two sequential searches, first to find notices on the regulator hosts above and then to find reports on www.reuters.com, apnews.com and www.bbc.com. Each channel filters results against its own source list. A failure stops the refresh without a partial report. Earlier calls may still be billed. Check usage before retrying. There is no scheduler or automatic retry.
 
 Compare exact URLs only. A changed article at an existing URL will not count as new. A missing result can reflect search ranking or coverage and never clears previous concerns. Review all leads and verify the publisher, legal entity, jurisdiction and whether the merchant is a victim, subject or unrelated party. Domain mentions alone leave entity identity unverified. Neither channel updates enforcement or dispatch.
+
+## Schedule owner-scoped review
+
+The optional `merchant_monitor` command runs one pass. Run it on one trusted operator host with read-only access to the merchant directory through `SENTINEL_DATABASE_URL`. Unlike the standalone research commands, this job reads the database. It writes only to its own local SQLite file. Restrict that file, its directory and job logs to the reviewer. Use a separate store for each deployment. Never point it at the application database or a temporary filesystem.
+
+Each requested domain must match exactly one active merchant for the specified owner after domain normalization. Unknown, inactive and ambiguous domains return `unresolved` without a search. An exact match binds a directory ID and version. A regulator or journalist could still be describing an impersonator or victim. Article attribution remains unverified. Searches disclose only the domain and fixed query terms. No evidence is applied to payment rules, risk scores or dispatch.
+
+For an offline check, use a test registry containing one active example.com entry owned by demo. From the backend directory run the following command twice.
+
+```sh
+python -m app.ops.merchant_monitor --owner demo --store ./demo-reviews.sqlite --fixture examples/merchant-refresh.json example.com
+```
+
+The second run uses the recorded slot. Fixture and live histories are separate. To enable paid monitoring, supply an Exa key through a protected job environment, replace the example owner and domains with approved public values and adjust the paths. This example crontab entry is disabled until the operator removes the comment.
+
+```cron
+# 17 * * * * cd /opt/sentinel/backend && /opt/sentinel/.venv/bin/python -m app.ops.merchant_monitor --owner demo --store /var/lib/sentinel-reviews/history.sqlite --live-limit 2 example.com example.org
+```
+
+The limit permits up to two searches per merchant for 1–100 merchants per invocation. Additional domains are deferred to the next pass. Schedule enough passes to cover the list. Separate overlapping invocations each have their own limit. A shared store reserves each owner/domain once per UTC calendar window starting on days 1, 8, 15 and 22. The reservation commits before network access. A crash or failure consumes that window even if the provider did not return results. Do not delete the store to retry. Monitor exit codes and investigate failed, incomplete or changed bindings. Check billing independently.
+
+Read the private store with a SQLite client. For example, to inspect historical review records use
+
+```sql
+SELECT owner, domain, merchant, version, slot, status, report
+FROM reviews WHERE origin = 'exa' ORDER BY slot DESC;
+```
+
+Compare reports only within the same owner, domain, merchant and version. The job checks the binding again after retrieval and discards results on a change. Historical entries are retained for audit. Verify the current registry and original source before acting. Old snapshots and missing results never clear risk. Configure backups and retention according to your data policy, preserving the current window's claims.

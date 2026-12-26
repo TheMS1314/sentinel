@@ -4,7 +4,7 @@ Sentinel evaluates proposed agent purchases against an owner-configured policy, 
 
 [Shadow Mode and historical replay](docs/SHADOW.md) compares policy snapshots against CSV files or a mirrored stream in an isolated advisory worker.
 
-[Merchant research with Exa](docs/MERCHANT_RESEARCH.md) includes optional commands for finding regulator notices and comparing them with media leads across refreshes. A human checks each lead. Search results never enter the payment decision flow automatically.
+[Merchant research with Exa](docs/MERCHANT_RESEARCH.md) includes optional commands for finding regulator notices and comparing them with media leads across refreshes. A human checks each lead. Search results never enter the payment decision flow automatically. The [optional scheduled monitor](docs/MERCHANT_RESEARCH.md#schedule-owner-scoped-review) matches domains to active owner records and saves review history.
 
 ## Decision flow
 
