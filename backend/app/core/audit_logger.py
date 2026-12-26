@@ -12,7 +12,7 @@ complete and consistent.
 """
 
 from __future__ import annotations
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_, case
 from datetime import timedelta
 from app.core.validation import utc_timestamp
@@ -100,19 +100,23 @@ class AuditLogger:
     def get_recent_transactions_for_agent(
         self, agent_id: str, limit=200, before=None, approved_only=False
     ) -> list[HistoryItem]:
-        # Full relevant history is required for budget/velocity correctness.
-        # Eager load decisions and ledger state to avoid per-row lookups.
+        # Project the history fields directly, without materializing ORM graphs.
+        fields = TransactionRequest.__dataclass_fields__
         rows = (
             self.db.query(
-                TransactionRecord, PaymentRecord.state, PaymentRecord.budget_day
+                *(getattr(TransactionRecord, key) for key in fields),
+                PaymentRecord.state,
+                PaymentRecord.budget_day,
+                DecisionRecord.verdict,
+                DecisionRecord.human_override,
             )
+            .select_from(TransactionRecord)
             .outerjoin(
                 PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id
             )
-            .options(
-                joinedload(TransactionRecord.decision).load_only(
-                    DecisionRecord.verdict, DecisionRecord.human_override
-                )
+            .outerjoin(
+                DecisionRecord,
+                DecisionRecord.request_id == TransactionRecord.request_id,
             )
             .filter(TransactionRecord.agent_id == agent_id)
         )
@@ -124,21 +128,17 @@ class AuditLogger:
             rows.order_by(TransactionRecord.requested_at_iso.desc()).limit(limit).all()
         )
         items = []
-        for r, state, budget_day in rows:
-            decision = r.decision
-            request = TransactionRequest(
-                **{
-                    key: float(r.amount) if key == "amount" else getattr(r, key)
-                    for key in TransactionRequest.__dataclass_fields__
-                }
-            )
+        for row in rows:
+            values = {key: row._mapping[key] for key in fields}
+            values["amount"] = float(values["amount"])
             items.append(
                 HistoryItem(
-                    request=request,
-                    verdict=decision.verdict if decision else "UNKNOWN",
-                    human_override=decision.human_override if decision else None,
-                    budget_day=budget_day,
-                    payment_status=state or ("not_sent" if decision else "unknown"),
+                    request=TransactionRequest(**values),
+                    verdict=row.verdict or "UNKNOWN",
+                    human_override=row.human_override,
+                    budget_day=row.budget_day,
+                    payment_status=row.state
+                    or ("not_sent" if row.verdict else "unknown"),
                 )
             )
         return items

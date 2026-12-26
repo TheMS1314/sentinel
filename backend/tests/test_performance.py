@@ -163,3 +163,26 @@ def test_context_bounds_queries_and_counts_blocks(estate):
     assert attempts == 2 and spent == 229
     assert len(history) == 1 and history[0].verdict == "APPROVE"
     assert "policy_snapshot" not in statements[-1]
+    assert history[0].request == approved
+    assert history[0].payment_status == "mock"
+    assert "submitted_credential_version" not in statements[-1]
+
+
+def test_database_counts_skip_history_scans(estate):
+    from app.core.rule_engine import RuleEngine
+
+    class UnreadableHistory(list):
+        def __iter__(self):
+            pytest.fail("Database totals already cover spend and velocity")
+
+    policy = estate[-1][0]
+    txn = request(policy)
+    rules = RuleEngine()
+    expected = rules.evaluate(policy, txn, [])
+    assert "velocity_limit" in expected.checked_rules
+    assert (
+        rules.evaluate(
+            policy, txn, UnreadableHistory(), reserved_total_paise=0, attempt_count=0
+        )
+        == expected
+    )
