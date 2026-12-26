@@ -88,7 +88,10 @@ def review(domain, payload, origin):
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list) or len(results) > 10:
         raise ValueError("Unexpected results")
-    mentions = re.compile(r"(?<![\w.-])" + re.escape(domain) + r"(?![\w-]|\.\w)", re.I)
+    # IDNA treats three additional characters as domain label separators.
+    mentions = re.compile(
+        r"(?<![\w.。．｡-])" + re.escape(domain) + r"(?![\w-]|[.。．｡]\w)", re.I
+    )
     leads = {}
     for item in results:
         if not isinstance(item, dict):
