@@ -104,11 +104,15 @@ def test_paced_shared_budget(worker_heap, estate):
             seconds=seconds,
             workers=2 if profile == "smoke" else 8,
             isolated=True,
+            warm_connection=engine.connect
+            if os.getenv("SENTINEL_LOAD_WARM_POOL") == "1"
+            else None,
             stop_on_drop=profile == "pilot"
             and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
         reports[label]["startup_objects_frozen"] = worker_heap
         reports[label]["clock_cpu"] = os.getenv("SENTINEL_LOAD_CLOCK_CPU")
+        reports[label]["backup_cpu"] = os.getenv("SENTINEL_LOAD_BACKUP_CPU")
         print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
     ids = db.query(TransactionRecord.request_id).filter(
         TransactionRecord.agent_id.in_([p.agent_id for p in policies])
@@ -425,7 +429,60 @@ def test_optional_clock_affinity(monkeypatch):
 
     affinity = MagicMock()
     monkeypatch.setattr(os, "sched_setaffinity", affinity, raising=False)
+    monkeypatch.delenv("SENTINEL_LOAD_BACKUP_CPU", raising=False)
     monkeypatch.setenv("SENTINEL_LOAD_CLOCK_CPU", "4")
     monkeypatch.setattr(paced, "_clock", lambda **kwargs: iter(()))
     paced._send_clock(MagicMock())
     affinity.assert_called_once_with(0, {4})
+
+
+def test_one_claim_per_deadline(monkeypatch):
+    from app.loadtest import paced
+    from threading import BoundedSemaphore
+
+    monkeypatch.setattr(paced, "perf_counter", lambda: 0)
+    slots = BoundedSemaphore(1)
+    schedule = paced._Schedule(4, 1, slots, False)
+    assert schedule.claim(0, 0) == (0, 0)
+    assert schedule.claim(0, 0) is None
+    monkeypatch.setattr(paced, "perf_counter", lambda: 0.25)
+    assert schedule.claim(1, 0.25) is None
+    slots.release()
+    assert schedule.claim(1, 0.25) is None
+    monkeypatch.setattr(paced, "perf_counter", lambda: 0.75)
+    assert schedule.claim(2, 0.5) is None
+    assert schedule.claim(3, 0.75) == (3, 0.75)
+    assert schedule.result()[1][1:3] == (1, 1)
+
+
+def test_paired_clock_and_pool_warmup(monkeypatch):
+    from contextlib import contextmanager
+    from threading import get_ident
+
+    cores = sorted(getattr(os, "sched_getaffinity", lambda _: set())(0))
+    if len(cores) < 2:
+        pytest.skip("Two Linux CPUs required")
+    monkeypatch.setenv("SENTINEL_LOAD_CLOCK_CPU", str(cores[0]))
+    monkeypatch.setenv("SENTINEL_LOAD_BACKUP_CPU", str(cores[1]))
+    active = set()
+    warmed = set()
+    calls = []
+
+    @contextmanager
+    def connect():
+        active.add(get_ident())
+        warmed.add(get_ident())
+        yield
+        active.remove(get_ident())
+
+    def submit(i):
+        assert not active and get_ident() in warmed
+        calls.append(i)
+        return "APPROVE"
+
+    result = measure(
+        submit, rate=4, seconds=1, workers=2, isolated=True, warm_connection=connect
+    )
+    assert len(warmed) == 2 and result["warmed_pool"]
+    assert sorted(calls) == list(range(4))
+    assert result["complete"]
