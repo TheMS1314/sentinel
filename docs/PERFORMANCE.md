@@ -14,7 +14,10 @@ SENTINEL_PERFORMANCE_PROFILE=short python -m pytest -q -s backend/tests/test_per
 | --- | ---: | ---: | ---: | ---: |
 | smoke (default) | 2 s | 1 s | 140 | 90 |
 | short | 30 s | 5 s | 1,100 | 850 |
+| endurance | 600 s | 5 s | 12,500 | 12,250 |
 | pilot | 1,800 s | 60 s | 42,000 | 39,000 |
+
+To check sustained scheduling beyond 8,409 arrivals, use `SENTINEL_PERFORMANCE_PROFILE=endurance` and `--timeout=900`. Check both stage reports for dropped arrivals and latency. Like short, this profile asserts accounting separately from capacity.
 
 For the long rehearsal use `SENTINEL_PERFORMANCE_PROFILE=pilot` with `--timeout=2400`. Use a fresh database for each run. Avoid crossing UTC hour boundaries, which intentionally trigger clock checks. Reserve the full run for a machine that can first sustain the short profile.
 
@@ -42,3 +45,10 @@ The driver counts arrivals at least one interval late as `dropped_late`. For arr
 For an early pilot check set `SENTINEL_STOP_ON_DROP=1` with the pilot profile. The first missed arrival fails the test after outstanding tasks drain. This incomplete run produces no accounting or capacity verdict for the interrupted stage. Leave the variable unset for full distributions and post-run ledger checks. Both modes retain the same arrival deadlines and pass criteria.
 
 The PostgreSQL harness collects setup garbage once before starting the first clock and keeps automatic garbage collection enabled in both timed stages. A no-op dispatch method substitutes for the external gateway without allocating a mock call history per request. Deterministic requests use the same orchestrator as production. It now initializes semantic retrieval and reasoning on first use. The synthetic profile does not establish semantic or provider latency.
+
+
+## Isolated PostgreSQL load clock
+
+The PostgreSQL workload spawns a dedicated process for each stage. Its monotonic clock schedules arrivals independently of Python garbage collection and interpreter contention in the authorization process. The child receives only timing parameters, a pipe and the semaphore. It never receives a database connection, policy or callable. Worker threads still run in the parent. The HTTP driver retains the in-process clock.
+
+An arrival reserves one of the same bounded worker slots before crossing the pipe. A worker releases it only after the operation ends. Pipe delay and time waiting for the parent count toward start lag and scheduled latency. The driver cannot build an unbounded queue or count a late arrival as a success. Reports expose the clock choice in `isolated_clock`. A host scheduling pause can still cause late drops, and busy workers can still cause saturation. Inspect both counters and all latency distributions.

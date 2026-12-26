@@ -1,0 +1,6 @@
+{
+  "openai": {"name": "replace-openai-model", "input_rate": 5, "output_rate": 20},
+  "anthropic": {"name": "replace-anthropic-model", "input_rate": 10, "output_rate": 40},
+  "per_review_microusd": 50000,
+  "monthly_microusd": 1000000
+}

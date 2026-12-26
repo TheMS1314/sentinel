@@ -48,7 +48,12 @@ def test_limits(rate, seconds, workers):
 def test_paced_shared_budget(estate):
     db, org, teams, policies = estate
     profile = os.getenv("SENTINEL_PERFORMANCE_PROFILE", "smoke")
-    steady, burst = {"smoke": (2, 1), "short": (30, 5), "pilot": (1800, 60)}[profile]
+    steady, burst = {
+        "smoke": (2, 1),
+        "short": (30, 5),
+        "endurance": (600, 5),
+        "pilot": (1800, 60),
+    }[profile]
     # One paise each. The organization reaches its limit halfway through a
     # fully delivered burst. Do not let unrelated velocity limits mask contention.
     cap = steady * 20 + burst * 50
@@ -91,6 +96,7 @@ def test_paced_shared_budget(estate):
             rate=rate,
             seconds=seconds,
             workers=2 if profile == "smoke" else 8,
+            isolated=True,
             stop_on_drop=profile == "pilot"
             and os.getenv("SENTINEL_STOP_ON_DROP") == "1",
         )
@@ -284,3 +290,30 @@ def test_deterministic_approval_skips_semantic_initialization(estate, monkeypatc
         evaluator(db).evaluate_transaction(policies[0], request(policies[0])).verdict
         == "APPROVE"
     )
+
+
+def test_isolated_clock_bounds_queued_work_during_parent_pause(monkeypatch):
+    import time
+    from app.loadtest import paced
+
+    # Stall the receiver before it can dispatch the first task. A slot must
+    # already be occupied, even though the worker hasn't seen the request.
+    class StalledPool(paced.ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            time.sleep(1.1)
+            return super().submit(*args, **kwargs)
+
+    monkeypatch.setattr(paced, "ThreadPoolExecutor", StalledPool)
+    calls = []
+
+    def submit(index):
+        calls.append(index)
+        return "APPROVE"
+
+    result = measure(submit, rate=4, seconds=1, workers=1, isolated=True)
+    assert result["isolated_clock"] and calls == [0]
+    assert (
+        result["dropped"] == result["dropped_late"] + result["dropped_saturated"] == 3
+    )
+    assert result["start_lag"]["p95_ms"] >= 1000
+    assert not result["meets_target"]
