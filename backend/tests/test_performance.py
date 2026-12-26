@@ -1,0 +1,165 @@
+"""PostgreSQL shared-budget workload. No network or payment dispatch."""
+
+import json
+import os
+import pytest
+from sqlalchemy.exc import OperationalError, TimeoutError
+from app.core.budgets import totals, month_now
+from app.loadtest.paced import measure, percentiles, summarize
+from app.models.db import (
+    SessionLocal,
+    engine,
+    PolicyRecord,
+    PaymentRecord,
+    LedgerTransfer,
+    TransactionRecord,
+    DecisionRecord,
+)
+from test_budgets import estate as estate, plan, evaluator
+from test_intelligence import request
+
+
+def test_tail_and_incomplete_runs():
+    assert percentiles(range(1, 101)) == dict(p50_ms=50, p95_ms=95, p99_ms=99)
+    assert percentiles([])["p95_ms"] is None
+    result = summarize([("APPROVE", 180, 10), ("unavailable", 4, 2)], 3, 1, 2)
+    assert result["start_lag"]["p95_ms"] == 170
+    assert result["dropped"] == result["failed"] == 1
+    assert result["decisions_per_second"] == 0.5
+    assert not result["meets_target"]
+    assert not summarize([("BLOCK", 250, 20)], 1, 1, 1)["meets_target"]
+    assert summarize([("HOLD", 249, 10)], 1, 1, 1)["meets_target"]
+
+
+@pytest.mark.parametrize(
+    "rate,seconds,workers",
+    [(0, 1, 1), (101, 1, 1), (20, 1801, 1), (100, 500, 1), (1, 1, 33), (True, 1, 1)],
+)
+def test_limits(rate, seconds, workers):
+    with pytest.raises(ValueError):
+        measure(None, rate=rate, seconds=seconds, workers=workers)
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql", reason="Requires disposable PostgreSQL"
+)
+def test_paced_shared_budget(estate):
+    db, org, teams, policies = estate
+    profile = os.getenv("SENTINEL_PERFORMANCE_PROFILE", "smoke")
+    steady, burst = {"smoke": (2, 1), "short": (30, 5), "pilot": (1800, 60)}[profile]
+    # One paise each. The organization reaches its limit halfway through a
+    # fully delivered burst. Do not let unrelated velocity limits mask contention.
+    cap = steady * 20 + burst * 50
+    for policy in policies:
+        policy.velocity.max_count = 100000
+        db.query(PolicyRecord).filter_by(
+            agent_id=policy.agent_id
+        ).one().policy_json = policy.to_dict()
+    db.commit()
+    config = plan(estate, organization=cap)
+
+    def submit(i):
+        policy = policies[i % len(policies)]
+        with SessionLocal() as session:
+            try:
+                return (
+                    evaluator(session)
+                    .evaluate_transaction(policy, request(policy, amount=0.01))
+                    .verdict
+                )
+            except OperationalError as exc:
+                return (
+                    "lock_timeout"
+                    if getattr(exc.orig, "pgcode", None) == "55P03"
+                    else "unavailable"
+                )
+            except TimeoutError:
+                return "pool_timeout"
+
+    reports = {}
+    for label, rate, seconds in [("steady", 20, steady), ("burst", 100, burst)]:
+        reports[label] = measure(
+            submit, rate=rate, seconds=seconds, workers=2 if profile == "smoke" else 8
+        )
+        print("SENTINEL_LOAD", label, json.dumps(reports[label]), flush=True)
+    ids = db.query(TransactionRecord.request_id).filter(
+        TransactionRecord.agent_id.in_([p.agent_id for p in policies])
+    )
+    approved = {
+        r[0]
+        for r in db.query(DecisionRecord.request_id).filter(
+            DecisionRecord.request_id.in_(ids), DecisionRecord.verdict == "APPROVE"
+        )
+    }
+    payments = db.query(PaymentRecord).filter(PaymentRecord.request_id.in_(ids)).all()
+    entries = db.query(LedgerTransfer).filter(LedgerTransfer.request_id.in_(ids)).all()
+    assert approved and approved == {p.request_id for p in payments} == {
+        r.request_id for r in entries
+    }
+    assert len(entries) == len(approved)
+    assert all(p.amount_paise == 1 and p.state == "pending" for p in payments)
+    assert all(
+        r.amount_paise == 1 and r.debit == "reserved" and r.credit == "available"
+        for r in entries
+    )
+    assert (
+        totals(db, org, month_now(db), config["teams"])["organization"]
+        == len(approved)
+        <= cap
+    )
+    assert ids.count() == sum(r["decisions"] for r in reports.values())
+    completed = sum(r["decisions"] for r in reports.values())
+    assert all(r["failed"] == 0 and r["decisions"] > 0 for r in reports.values()), (
+        reports
+    )
+    assert len(approved) == min(cap, completed)
+    assert sum(r["outcomes"].get("BLOCK", 0) for r in reports.values()) == max(
+        0, completed - cap
+    )
+    if profile == "pilot":
+        assert all(r["meets_target"] for r in reports.values())
+
+
+def test_bounded_driver_counts_failures_and_redacts_errors():
+    def submit(i):
+        if i == 0:
+            raise RuntimeError("private text")
+        return "not-a-verdict"
+
+    result = measure(submit, rate=2, seconds=1, workers=1)
+    assert result["outcomes"] == {"error": 1, "invalid": 1}
+    assert result["scheduled_latency"]["p95_ms"] is None
+    assert not result["complete"] and not result["meets_target"]
+    assert "private text" not in json.dumps(result)
+
+
+def test_context_bounds_queries_and_counts_blocks(estate):
+    from sqlalchemy import event
+    from app.core.audit_logger import AuditLogger
+    from test_intelligence import request
+
+    db, _, _, policies = estate
+    plan(estate)
+    p = policies[0]
+    worker = evaluator(db)
+    assert worker.evaluate_transaction(p, request(p, amount=5000)).verdict == "BLOCK"
+    approved = request(p, amount=2.29)
+    assert worker.evaluate_transaction(p, approved).verdict == "APPROVE"
+    db.get(PaymentRecord, approved.request_id).state = "mock"
+    db.commit()
+    db.expunge_all()
+    conn = db.connection()
+    statements = []
+
+    def count(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(conn, "before_cursor_execute", count)
+    try:
+        history, spent, attempts = AuditLogger(db).evaluation_context(request(p), p)
+    finally:
+        event.remove(conn, "before_cursor_execute", count)
+    assert len(statements) == 2
+    assert attempts == 2 and spent == 229
+    assert len(history) == 1 and history[0].verdict == "APPROVE"
+    assert "policy_snapshot" not in statements[-1]
