@@ -4,7 +4,7 @@ Operator attestation is not acquirer verification or proof of settlement routing
 """
 
 import os
-from app.models.db import MerchantIdentity, TransactionRecord, PaymentRecord
+from app.models.db import MerchantIdentity, PaymentRecord
 
 
 def resolve(db, policy, request):
@@ -28,15 +28,14 @@ def resolve(db, policy, request):
     return None
 
 
-def dispatch_binding(db, request_id):
-    tx = db.query(TransactionRecord).filter_by(request_id=request_id).first()
+def dispatch_binding(db, tx):
     if not tx or not tx.merchant_id:
         return (
             "No registered merchant identity for dispatch"
             if os.environ.get("SENTINEL_ENV") == "production"
             else None
         )
-    payment = db.get(PaymentRecord, request_id)
+    payment = db.get(PaymentRecord, tx.request_id)
     row = (
         db.query(MerchantIdentity)
         .filter_by(merchant_id=tx.merchant_id)

@@ -40,7 +40,8 @@ from app.core.intelligence import (
     GUARD_LOCK,
     processing_time,
     confirmed_dispatch_threat,
-    dispatch_authority,
+    check_dispatch_authority,
+    dispatch_context,
 )
 from app.rag.case_retriever import CaseRetriever, PastCase
 
@@ -448,16 +449,17 @@ class SentinelOrchestrator:
                 payment.updated_at = processing_time(self.db)
                 self.audit.update_razorpay_status(request_id, "expired", None)
                 return {"status": "expired"}
+            tx = dispatch_context(self.db, request_id)
             blocked = (
                 (
                     "Payment dispatch is paused by this deployment"
                     if deployment_dispatch_paused()
                     else None
                 )
-                or dispatch_authority(self.db, request_id)
-                or dispatch_binding(self.db, request_id)
+                or check_dispatch_authority(self.db, tx)
+                or dispatch_binding(self.db, tx)
                 or dispatch_permission(self.db, payment)
-                or confirmed_dispatch_threat(self.db, request_id)
+                or confirmed_dispatch_threat(self.db, tx)
             )
             if blocked:
                 payment.error = blocked
@@ -484,11 +486,7 @@ class SentinelOrchestrator:
                 )
             )
             amount = payment.amount_paise / 100
-            merchant_id = (
-                self.db.query(TransactionRecord.merchant_id)
-                .filter_by(request_id=request_id)
-                .scalar()
-            )
+            merchant_id = tx.merchant_id
             notes = {"request_id": request_id}
             if merchant_id:
                 notes["sentinel_merchant_id"] = merchant_id

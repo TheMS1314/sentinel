@@ -36,6 +36,25 @@ The test compares the approved IDs with the payment and transfer IDs, checks deb
 
 The isolated Compose acceptance script preserves its 24-request concurrent HTTP sample and adds paced hard-cap checks at 20/s for two seconds and 100/s for one second. These use the local reverse proxy, application replicas, authentication and shared quotas. Every decision must be BLOCK. HTTP 429 and 503 are counted separately and prevent a passing performance result. Unexpected failures or no decisions fail the smoke check. See the http_hard_cap entries in the container acceptance artifact.
 
+### Authenticated HTTP authorization and recovery
+
+The containers job in `.github/workflows/sentinel-ci.yml` runs `python scripts/container_acceptance.py` on a fresh, disposable CI Compose stack. Follow that job's setup and teardown in a clean checkout. The script requires `SENTINEL_ACCEPTANCE=1` and a unique `sentinel-ci-*` project. It stops dependencies, changes dispatch controls and writes synthetic credentials and financial records. Both backends must use mock Razorpay. The CI overlay enables startup heap freezing on both replicas.
+
+The mixed test uses four scoped agent credentials, separate owners and merchants, and eight client slots through Nginx. Invalid credentials must return 401 and cross-agent submissions 403 without writes. The test checks each subject's Redis quota bucket. One in five purchases exceeds the 1,000 INR limit. Other purchases cost 1 INR and exercise the normal dispatch path to the in-process mock.
+
+| Stage | Offered | Duration | Approvals | Blocks |
+| --- | ---: | ---: | ---: | ---: |
+| Steady | 20/s | 5 s | 80 | 20 |
+| Burst | 40/s | 2 s | 64 | 16 |
+
+Each stage requires zero drops and failures, matching response IDs and verdicts, and scheduled p95 below 250 ms. This short test includes HTTP and database authorization costs. It excludes external gateway latency and settlement. It is separate from the 42,000-request internal pilot.
+
+After timing, four concurrent submissions must return 503 with Redis stopped, leaving no records. After Redis restarts and readiness returns, the same IDs must authorize. A dispatch freeze then leaves four additional approvals pending with no claims. After resume, the outbox must dispatch within the polling window without client resubmission. Eight replays must preserve all orders. PostgreSQL checks cover all 188 unique requests, including 152 mock orders with one claim and the exact reservation and mock journal transitions per order. Blocks cannot have payment records, claims or transfers.
+
+Read `timings.http_authorization` in the container-acceptance artifact. Recovery durations include Compose restart and readiness polling for Redis, or the resume call and database observation for the outbox. The timings exclude fault setup. The standard output also includes per-stage `HTTP_AUTHORIZATION` lines for incomplete runs.
+
+### Other dependency drills
+
 The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.
 
 ## Diagnosing missed arrivals

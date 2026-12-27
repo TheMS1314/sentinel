@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from app.schema_version import SCHEMA_REVISION
 from app.loadtest.paced import measure, percentiles
+from app.loadtest import http_authorization
 
 if os.environ.get("SENTINEL_ACCEPTANCE") != "1" or not os.environ.get(
     "COMPOSE_PROJECT_NAME", ""
@@ -93,6 +94,15 @@ def check(name, condition):
 
 
 wait_ready()
+for replica in ("backend1", "backend2"):
+    compose(
+        "exec",
+        "-T",
+        replica,
+        "python",
+        "-c",
+        "from app.core.razorpay_gateway import RazorpayGateway; raise SystemExit(0 if RazorpayGateway().mock_mode else 1)",
+    )
 check("built_frontend", http("/")[0] == 200)
 agent = "ci_" + uuid.uuid4().hex
 policy = {
@@ -855,6 +865,16 @@ for stage, rate, seconds in [("steady", 20, 2), ("burst", 100, 1)]:
         metrics["decisions"] > 0
         and set(metrics["outcomes"]) <= {"BLOCK", "throttled", "unavailable"},
     )
+report["timings"]["http_authorization"] = http_authorization.run(
+    http, compose, wait_ready, policy, purchase
+)
+recovery = report["timings"]["http_authorization"]
+check(
+    "authenticated_http_recovery",
+    recovery["reconciled_requests"] == 188
+    and recovery["mock_orders"] == 152
+    and all(stage["meets_target"] for stage in recovery["stages"].values()),
+)
 report["images"] = compose("images", "--format", "json").decode()
 artifacts = ROOT / "artifacts"
 artifacts.mkdir(exist_ok=True)
