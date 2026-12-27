@@ -176,6 +176,8 @@ def assessment(db, merchant):
         else []
     )
     names = required | {b.provider for b in bindings}
+    if not names:
+        return []
     now = processing_time(db)
     reports = []
     for name in sorted(names):

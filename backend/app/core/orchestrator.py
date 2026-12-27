@@ -18,7 +18,7 @@ from app.models.db import (
 )
 from app.core.rule_engine import RuleEngine, ESCALATE, result_to_decision
 from app.core.llm_reasoner import LLMReasoner
-from app.core.audit_logger import AuditLogger
+from app.core.audit_logger import AuditLogger, write_time
 from app.core.razorpay_gateway import RazorpayGateway
 from app.core.behavioral_baseline import BehavioralBaseline
 from app.core.risk_score import RiskScorer
@@ -287,13 +287,13 @@ class SentinelOrchestrator:
                 if actor_id != "internal" or not request.raw_agent_goal.strip():
                     request.raw_agent_goal = policy.authorized_goal
                 identity_error = resolve_merchant(self.db, policy, request)
-                history, reserved, attempts = self.audit.evaluation_context(
+                reserved, attempts, has_history = self.audit.evaluation_totals(
                     request, policy
                 )
                 result = self.rule_engine.evaluate(
                     policy,
                     request,
-                    history,
+                    [],
                     reserved_total_paise=reserved,
                     attempt_count=attempts,
                 )
@@ -327,6 +327,13 @@ class SentinelOrchestrator:
                         decision.checked_rules.append("semantic_policy_changed")
                 else:
                     decision = result_to_decision(request, result)
+                # Rule evaluation uses exact financial and velocity totals.
+                # Only approvals need up to 200 behavioral observations.
+                if decision.verdict == "APPROVE":
+                    timestamp = utc_timestamp(request.requested_at_iso)
+                    history = self.audit.approved_history(
+                        request.agent_id, timestamp, has_history
+                    )
                 self.audit.log_transaction(
                     request, scenario_tag, actor_id, actor_version
                 )
@@ -335,8 +342,7 @@ class SentinelOrchestrator:
                         [
                             h
                             for h in history
-                            if utc_timestamp(h.request.requested_at_iso)
-                            <= utc_timestamp(request.requested_at_iso)
+                            if utc_timestamp(h.request.requested_at_iso) <= timestamp
                         ],
                         request,
                     )
@@ -472,9 +478,7 @@ class SentinelOrchestrator:
                     PaymentRecord.request_id == request_id,
                     PaymentRecord.state == "pending",
                 )
-                .values(
-                    state="processing", error=None, updated_at=processing_time(self.db)
-                )
+                .values(state="processing", error=None, updated_at=write_time(self.db))
             ).rowcount
             if claimed != 1:
                 raise ConflictError("Payment dispatch claim changed concurrently")
@@ -482,7 +486,7 @@ class SentinelOrchestrator:
                 DispatchClaim(
                     request_id=request_id,
                     amount_paise=payment.amount_paise,
-                    claimed_at=processing_time(self.db),
+                    claimed_at=write_time(self.db),
                 )
             )
             amount = payment.amount_paise / 100
@@ -520,11 +524,12 @@ class SentinelOrchestrator:
             self.db.commit()
             return outcome
         payment.state, payment.order_id = status, result.get("order_id")
-        payment.updated_at = processing_time(self.db)
+        payment.updated_at = write_time(self.db)
         payment.error = result.get("error")
         self.audit.update_razorpay_status(request_id, status, payment.order_id)
+        outcome = {"status": status, "order_id": payment.order_id}
         self.db.commit()
-        return {"status": status, "order_id": payment.order_id}
+        return outcome
 
     def resolve_hold(
         self,
@@ -602,13 +607,11 @@ class SentinelOrchestrator:
                 identity_error = resolve_merchant(self.db, policy, request)
                 if identity_error:
                     raise ConflictError(identity_error)
-                history, reserved, attempts = self.audit.evaluation_context(
-                    request, policy
-                )
+                reserved, attempts, _ = self.audit.evaluation_totals(request, policy)
                 check = self.rule_engine.evaluate(
                     policy,
                     request,
-                    history,
+                    [],
                     reserved_total_paise=reserved,
                     attempt_count=attempts,
                 )
