@@ -21,6 +21,8 @@ jobs:
       SENTINEL_PERFORMANCE_PROFILE: pilot
       SENTINEL_FREEZE_STARTUP_HEAP: '1'
       SENTINEL_LOAD_CLOCK_CPU: '3'
+      SENTINEL_LOAD_BACKUP_CPU: '2'
+      SENTINEL_LOAD_WARM_POOL: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -38,14 +40,14 @@ jobs:
           postgres --version
           nproc
           initdb -D "$PGHOST" -A trust
-          taskset -c 0-2 pg_ctl -D "$PGHOST" -o "-k $PGHOST -h ''" -l "$RUNNER_TEMP/postgres.log" start
+          taskset -c 0,1 pg_ctl -D "$PGHOST" -o "-k $PGHOST -h ''" -l "$RUNNER_TEMP/postgres.log" start
           createdb pilot_test
           cd backend
           SENTINEL_DATABASE_URL="$SENTINEL_TEST_DATABASE_URL" python -m alembic upgrade head
       - name: Check 36000 steady and 6000 burst arrivals
         shell: bash
         run: |
-          taskset -c 0-2 python -m pytest -qs backend/tests/test_performance.py::test_paced_shared_budget --timeout=2400 | tee "$RUNNER_TEMP/pilot.log"
+          taskset -c 0,1 python -m pytest -qs backend/tests/test_performance.py::test_paced_shared_budget --timeout=2400 | tee "$RUNNER_TEMP/pilot.log"
       - name: Report measurements
         if: always()
         run: |

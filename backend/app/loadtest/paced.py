@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import ceil
 import os
 from multiprocessing import get_context
-from threading import BoundedSemaphore
+from threading import Barrier, BoundedSemaphore, Lock
 from time import perf_counter, sleep
 
 
@@ -45,42 +45,117 @@ def summarize(samples, offered, seconds, elapsed):
     )
 
 
-def _clock(rate, seconds, slots, stop_on_drop, *, dedicated=False):
-    start = perf_counter()
-    late = saturated = 0
-    first_drop = None
-    for i in range(rate * seconds):
-        due = start + i / rate
-        wait = due - perf_counter()
-        # An explicitly dedicated clock can poll during the last 10 ms.
-        # Dispatch never precedes the deadline. Late arrivals still count.
-        if dedicated:
-            if wait > 0.010:
-                sleep(wait - 0.010)
-            while perf_counter() < due:
-                pass
-        elif wait > 0:
-            sleep(wait)
+class _Schedule:
+    """One ordered stream. Only the first wakeup for a tick can reserve a slot."""
+
+    def __init__(self, rate, seconds, slots, stop_on_drop):
+        self.rate = rate
+        self.count = rate * seconds
+        self.slots = slots
+        self.stop_on_drop = stop_on_drop
+        self.index = self.late = self.saturated = 0
+        self.first_drop = None
+        self.backup_claims = 0
+        self.max_lag = 0.0
+        self.start = perf_counter()
+
+    def claim(self, i, due, secondary=False):
+        if i != self.index:
+            return None
+        self.index += 1
         lag = perf_counter() - due
-        if lag >= 1 / rate:
-            late += 1
-        elif not slots.acquire(False):
-            saturated += 1
+        self.max_lag = max(self.max_lag, lag)
+        self.backup_claims += int(secondary)
+        if lag >= 1 / self.rate:
+            self.late += 1
+        elif not self.slots.acquire(False):
+            self.saturated += 1
         else:
-            yield i, due
-            continue
-        if first_drop is None:
-            first_drop = dict(index=i, lag_ms=round(lag * 1000, 3))
-            if stop_on_drop:
-                break
-    yield None, (start, late, saturated, first_drop)
+            return i, due
+        if self.first_drop is None:
+            self.first_drop = dict(index=i, lag_ms=round(lag * 1000, 3))
+            if self.stop_on_drop:
+                self.index = self.count
+        return None
+
+    def result(self):
+        return None, (
+            self.start,
+            self.late,
+            self.saturated,
+            self.first_drop,
+            self.backup_claims,
+            self.max_lag,
+        )
+
+
+def _wait_until(due, poll):
+    wait = due - perf_counter()
+    if wait > poll:
+        sleep(wait - poll)
+    if poll:
+        while perf_counter() < due:
+            pass
+
+
+def _clock(*args, dedicated=False):
+    schedule = _Schedule(*args)
+    while schedule.index < schedule.count:
+        i = schedule.index
+        due = schedule.start + i / schedule.rate
+        _wait_until(due, 0.0005 if dedicated else 0)
+        message = schedule.claim(i, due)
+        if message:
+            yield message
+    yield schedule.result()
+
+
+def _paired_clock(sender, cpu, backup, *args):
+    # Independent Linux timer wakeups share one admission decision and pipe.
+    # The backup sleeps through normal dispatch and never retries a drop.
+    lock = Lock()
+    schedule = _Schedule(*args)
+
+    def start():
+        schedule.start = perf_counter()
+
+    ready = Barrier(2, action=start, timeout=5)
+
+    def run(core, secondary):
+        os.sched_setaffinity(0, {core})
+        ready.wait()
+        while True:
+            with lock:
+                i = schedule.index
+                if i >= schedule.count:
+                    return
+            due = schedule.start + i / schedule.rate
+            # Sleeping releases the GIL. A preempted busy poll would also
+            # prevent the other timer from claiming the current deadline.
+            _wait_until(due + 0.001 if secondary else due, 0)
+            with lock:
+                message = schedule.claim(i, due, secondary)
+                if message:
+                    sender.send(message)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other = pool.submit(run, backup, True)
+        run(cpu, False)
+        other.result()
+    sender.send(schedule.result())
 
 
 def _send_clock(sender, *args):
     cpu = os.getenv("SENTINEL_LOAD_CLOCK_CPU")
-    if cpu is not None:
-        os.sched_setaffinity(0, {int(cpu)})
+    backup = os.getenv("SENTINEL_LOAD_BACKUP_CPU")
     with sender:
+        if backup is not None:
+            if cpu is None or int(cpu) == int(backup):
+                raise ValueError("Backup clock requires a distinct primary CPU")
+            _paired_clock(sender, int(cpu), int(backup), *args)
+            return
+        if cpu is not None:
+            os.sched_setaffinity(0, {int(cpu)})
         for message in _clock(*args, dedicated=cpu is not None):
             sender.send(message)
 
@@ -109,7 +184,16 @@ def _isolated_clock(*args):
             process.close()
 
 
-def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False, isolated=False):
+def measure(
+    submit,
+    *,
+    rate,
+    seconds,
+    workers=8,
+    stop_on_drop=False,
+    isolated=False,
+    warm_connection=None,
+):
     """The caller supplies an isolated operation. No retries or unbounded backlog."""
     if (
         any(
@@ -151,10 +235,26 @@ def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False, isolated=Fa
             slots.release()
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
+        if warm_connection is not None:
+            # Hold each connection until every thread is up so LIFO pools
+            # cannot keep handing out one connection. No application work.
+            ready = Barrier(workers, timeout=10)
+
+            def warm():
+                try:
+                    with warm_connection():
+                        ready.wait()
+                except BaseException:
+                    ready.abort()
+                    raise
+
+            warmups = [pool.submit(warm) for _ in range(workers)]
+            for task in warmups:
+                task.result()
         clock = _isolated_clock if isolated else _clock
         for i, value in clock(rate, seconds, slots, stop_on_drop):
             if i is None:
-                start, late, saturated, first_drop = value
+                start, late, saturated, first_drop, backup_claims, max_lag = value
                 continue
             pending.append(pool.submit(invoke, i, value))
             if len(pending) >= 2 * workers:
@@ -180,6 +280,9 @@ def measure(submit, *, rate, seconds, workers=8, stop_on_drop=False, isolated=Fa
         seconds=seconds,
         workers=workers,
         isolated_clock=isolated,
+        warmed_pool=warm_connection is not None,
+        backup_claims=backup_claims,
+        max_clock_lag_ms=round(max_lag * 1000, 3),
         dropped_late=late,
         dropped_saturated=saturated,
         first_drop=first_drop,

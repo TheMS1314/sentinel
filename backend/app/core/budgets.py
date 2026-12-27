@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import timezone
 
-from sqlalchemy import func, text, or_
+from sqlalchemy import bindparam, select, func, text, or_
 from app.core.intelligence import control_event, processing_time
 from app.core.validation import paise, utc_timestamp
 from app.models.db import (
@@ -57,21 +57,22 @@ def month_now(db):
     return processing_time(db).astimezone(timezone.utc).strftime("%Y-%m")
 
 
-def totals(db, org, month, teams, *, projected=False):
-    """Count open exposure even across rollover. Captures stay in the reservation month."""
+def _totals_statement(projected):
+    org = bindparam("budget_org")
+    month = bindparam("budget_month")
     # A policy revision must never multiply spend. Agent ownership is immutable.
     owners = (
-        db.query(PolicyRecord.agent_id, PolicyRecord.owner_human_id)
+        select(PolicyRecord.agent_id, PolicyRecord.owner_human_id)
         .join(Team, Team.team_id == PolicyRecord.owner_human_id)
         .filter(Team.organization_id == org)
         .distinct()
         .subquery()
     )
-    if projected and use_payment_exposure(db):
+    if projected:
         source = payment_exposure.c
         day = source.budget_day
         rows = (
-            db.query(
+            select(
                 owners.c.owner_human_id,
                 owners.c.agent_id,
                 func.sum(source.amount_paise),
@@ -85,7 +86,7 @@ def totals(db, org, month, teams, *, projected=False):
             PaymentRecord.budget_day, TransactionRecord.requested_at_iso
         )
         rows = (
-            db.query(
+            select(
                 owners.c.owner_human_id,
                 owners.c.agent_id,
                 func.sum(source.amount_paise),
@@ -97,12 +98,25 @@ def totals(db, org, month, teams, *, projected=False):
             )
             .join(owners, owners.c.agent_id == TransactionRecord.agent_id)
         )
-    rows = rows.filter(
+    return rows.filter(
         or_(
             source.state.in_(("pending", "processing", "unknown", "created")),
             source.state.in_(("captured", "mock")) & day.startswith(month + "-"),
         )
     ).group_by(owners.c.owner_human_id, owners.c.agent_id)
+
+
+# Reuse SQL expressions, never balances or sessions, inside the budget lock.
+_RAW_TOTALS = _totals_statement(False)
+_PROJECTED_TOTALS = _totals_statement(True)
+
+
+def totals(db, org, month, teams, *, projected=False):
+    """Count open exposure even across rollover. Captures stay in the reservation month."""
+    statement = (
+        _PROJECTED_TOTALS if projected and use_payment_exposure(db) else _RAW_TOTALS
+    )
+    rows = db.execute(statement, {"budget_org": org, "budget_month": month})
     result = {
         "organization": 0,
         "departments": Counter(),
