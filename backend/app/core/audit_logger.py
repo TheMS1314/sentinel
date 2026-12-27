@@ -13,7 +13,7 @@ complete and consistent.
 
 from __future__ import annotations
 from sqlalchemy.orm import Session
-from sqlalchemy import bindparam, select, func, or_, and_, case
+from sqlalchemy import bindparam, select, update, func, or_, and_, case
 from datetime import timedelta
 from app.core.validation import utc_timestamp
 from app.core.intelligence import processing_time
@@ -98,6 +98,15 @@ _RAW_ATTEMPTS = _attempt_count(False)
 _CONTEXT = {interior: _projected_context(interior) for interior in (False, True)}
 
 
+def write_time(db):
+    """Stamp the write in PostgreSQL without a separate clock round trip."""
+    return (
+        func.clock_timestamp()
+        if db.bind.dialect.name == "postgresql"
+        else processing_time(db)
+    )
+
+
 class AuditLogger:
     def __init__(self, db: Session):
         self.db = db
@@ -124,7 +133,7 @@ class AuditLogger:
             scenario_tag=scenario_tag,
             submitted_by=actor_id,
             submitted_credential_version=actor_version,
-            created_at=processing_time(self.db),
+            created_at=write_time(self.db),
         )
         self.db.add(record)
         self.db.flush()
@@ -148,7 +157,7 @@ class AuditLogger:
             prompt_hash=decision.prompt_hash,
             llm_mode=decision.llm_mode,
             token_usage=decision.token_usage,
-            created_at=processing_time(self.db),
+            created_at=write_time(self.db),
         )
         self.db.add(record)
         self.db.flush()
@@ -157,11 +166,13 @@ class AuditLogger:
     def update_razorpay_status(
         self, request_id: str, status: str, ref: str | None = None
     ):
-        record = self.db.query(DecisionRecord).filter_by(request_id=request_id).first()
-        if record:
-            record.razorpay_status = status
-            record.razorpay_ref = ref
-            self.db.flush()
+        self.db.execute(
+            update(DecisionRecord)
+            .where(DecisionRecord.request_id == request_id)
+            .values(razorpay_status=status, razorpay_ref=ref)
+            .execution_options(synchronize_session="evaluate")
+        )
+        self.db.flush()
 
     def resolve_hold(self, request_id: str, human_verdict: str):
         """Human resolves a HOLD (HITL) -- APPROVE or BLOCK, recorded distinctly
@@ -203,7 +214,7 @@ class AuditLogger:
         )
         items = []
         for row in rows:
-            values = {key: row._mapping[key] for key in fields}
+            values = dict(zip(fields, row[: len(fields)], strict=True))
             values["amount"] = float(values["amount"])
             items.append(
                 HistoryItem(
@@ -261,7 +272,7 @@ class AuditLogger:
         )
         return int(committed), int(captured)
 
-    def evaluation_context(self, request, policy):
+    def evaluation_totals(self, request, policy):
         timestamp = utc_timestamp(request.requested_at_iso)
         # Count every attempt, including blocks, independently of financial
         # exposure. Both aggregates share a snapshot and one database round trip.
@@ -281,8 +292,7 @@ class AuditLogger:
             committed, count, history_exists = self.db.execute(
                 _CONTEXT[interior], dict(params, budget_day=day)
             ).one()
-            if not history_exists:
-                return [], int(committed), int(count)
+            return int(committed), int(count), bool(history_exists)
         else:
             attempts = _RAW_ATTEMPTS.params(**params)
             committed, count = (
@@ -292,10 +302,21 @@ class AuditLogger:
                 )
                 .one()
             )
-        history = self.get_recent_transactions_for_agent(
-            request.agent_id,
+        return int(committed), int(count), True
+
+    def evaluation_context(self, request, policy):
+        committed, count, has_history = self.evaluation_totals(request, policy)
+        history = self.approved_history(
+            request.agent_id, utc_timestamp(request.requested_at_iso), has_history
+        )
+        return history, committed, count
+
+    def approved_history(self, agent_id, timestamp, has_history):
+        if not has_history:
+            return []
+        return self.get_recent_transactions_for_agent(
+            agent_id,
             limit=200,
             before=timestamp.isoformat(),
             approved_only=True,
         )
-        return history, int(committed), int(count)

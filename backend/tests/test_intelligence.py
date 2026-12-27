@@ -468,6 +468,29 @@ def test_dispatch_reads_transaction_once_and_skips_unlimited_window(db):
     finally:
         event.remove(db.bind, "before_cursor_execute", record)
     assert result["status"] == "mock"
+    assert not db.in_transaction()
+    assert result["order_id"] == worker.gateway.create_order.return_value["order_id"]
+    assert not any(" from decisions " in sql for sql in statements)
     assert sum(" from transactions " in sql for sql in statements) == 1
     assert not any(" from dispatch_claims " in sql for sql in statements)
     assert db.get(DispatchClaim, req.request_id).amount_paise == 2929
+
+
+def test_rule_block_skips_history_but_next_approval_reads_it(db):
+    policy = make_policy(db)
+    worker = SentinelOrchestrator(db)
+    worker.gateway.create_order = MagicMock(
+        return_value={"status": "mock", "order_id": "mock_" + uid()}
+    )
+    assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
+    history = MagicMock(wraps=worker.audit.get_recent_transactions_for_agent)
+    worker.audit.get_recent_transactions_for_agent = history
+    assert (
+        worker.evaluate_transaction(policy, request(policy, amount=99999)).verdict
+        == "BLOCK"
+    )
+    history.assert_not_called()
+    worker.gateway.create_order.return_value["order_id"] = "mock_" + uid()
+    assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
+    history.assert_called_once()
+    assert history.call_args.kwargs["approved_only"]
