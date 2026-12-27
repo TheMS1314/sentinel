@@ -365,3 +365,97 @@ def test_production_queue_requires_authenticated_submitter(monkeypatch):
     monkeypatch.setenv("SENTINEL_ENV", "production")
     with pytest.raises(ValueError, match="submitting authority"):
         _process_single_evaluation({"agent_id": "test"})
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL row locks")
+def test_authority_reads_overlap_but_revocation_waits_for_commit(db):
+    from sqlalchemy import text, update
+    from sqlalchemy.exc import OperationalError
+    from app.core.auth import locked_authority
+
+    subject = "robot"
+    action(db, subject, "create", 0, role="agent", agent_ids=["a"])
+    first = locked_authority(db, subject)
+    assert first is not None
+    with SessionLocal() as other:
+        other.execute(text("SET LOCAL lock_timeout = '1s'"))
+        assert locked_authority(other, subject) == first
+        other.commit()
+        revoke = (
+            update(ServiceCredential)
+            .where(ServiceCredential.subject == subject)
+            .values(active=False)
+        )
+        other.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        with pytest.raises(OperationalError) as exc:
+            other.execute(revoke)
+        assert exc.value.orig.pgcode == "55P03"
+        other.rollback()
+        db.commit()
+        other.execute(revoke)
+        other.commit()
+    assert locked_authority(db, subject) is None
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_loaded_policy_preserves_credential_scope(db, managed):
+    from app.core.auth import Principal
+    from app.models.db import PolicyRecord
+
+    owner = "orgteam:example" if managed else "example"
+    p = make_policy(db, owner=owner)
+    row = db.query(PolicyRecord).filter_by(policy_id=p.policy_id).one()
+    for role in ("admin", "agent", "owner", "reviewer"):
+        for binding in ("", owner, "another"):
+            for ids in ((p.agent_id,), ("other",)):
+                principal = Principal("tester", role, binding, ids)
+                assert principal.permits_policy(row) == principal.permits_agent(
+                    p.agent_id, db
+                )
+
+
+def test_http_replay_compares_payload_once_under_agent_lock(db):
+    from sqlalchemy import event
+    from app.models.db import TransactionRecord
+
+    p = make_policy(db)
+    req = request(p, amount=5000)
+    body = {
+        k: getattr(req, k)
+        for k in (
+            "agent_id",
+            "request_id",
+            "merchant_name",
+            "merchant_category",
+            "amount",
+            "stated_intent",
+        )
+    }
+    client = TestClient(app, headers={"X-API-Key": KEY})
+    url = "/transactions/evaluate"
+    original = client.post(url, json=body)
+    assert original.status_code == 200 and original.json()["verdict"] == "BLOCK"
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        sql = " ".join(statement.lower().split())
+        if " from transactions " in sql and "where transactions.request_id =" in sql:
+            statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        replay = client.post(
+            url,
+            json=dict(
+                body,
+                requested_at_hour=3,
+                requested_at_iso="2020-01-01T03:00:00Z",
+                raw_agent_goal="override",
+            ),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert replay.status_code == 200 and replay.json() == original.json()
+    assert len(statements) == 1
+    assert client.post(url, json=dict(body, amount=1)).status_code == 409
+    assert db.query(TransactionRecord).filter_by(request_id=req.request_id).count() == 1

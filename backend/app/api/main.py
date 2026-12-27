@@ -894,17 +894,18 @@ def evaluate_transaction(
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "agent")
-    require_agent(principal, body.agent_id, db)
-    policy = load_policy(body.agent_id, db)
-    # Replays retain server-assigned event time; client timestamps never overwrite it.
-    existing = db.query(TransactionRecord).filter_by(request_id=body.request_id).first()
+    current = (
+        db.query(PolicyRecord).filter_by(agent_id=body.agent_id, active=True).first()
+    )
+    if current is None:
+        require_agent(principal, body.agent_id, db)
+        raise HTTPException(404, "No active policy for this agent")
+    if not principal.permits_policy(current):
+        raise HTTPException(403, "Agent outside credential scope")
+    policy = AgentPolicy.from_dict(current.policy_json)
+    # The orchestrator compares replays under the agent lock, ignoring
+    # server-owned timestamps and goals for authenticated requests.
     request = body.domain(policy)
-    if existing:
-        request.requested_at_iso, request.requested_at_hour = (
-            existing.requested_at_iso,
-            existing.requested_at_hour,
-        )
-        request.raw_agent_goal = existing.raw_agent_goal
     return (
         SentinelOrchestrator(db)
         .evaluate_transaction(

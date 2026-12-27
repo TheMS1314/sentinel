@@ -319,9 +319,9 @@ def check_dispatch_authority(db, tx):
     from app.core.auth import (
         principal_for_subject,
         database_authority,
-        principal_from_row,
+        locked_authority,
     )
-    from app.models.db import PaymentRecord, ServiceCredential
+    from app.models.db import PaymentRecord
 
     from app.core.providers import assessment
     from app.models.db import MerchantIdentity
@@ -357,14 +357,7 @@ def check_dispatch_authority(db, tx):
     # All mutation paths lock credential authority before policy records.
     # This makes revocation linearizable with claims without a reverse lock order.
     if database_authority():
-        row = (
-            db.query(ServiceCredential)
-            .filter_by(subject=actor)
-            .populate_existing()
-            .with_for_update()
-            .first()
-        )
-        principal = principal_from_row(row, now=processing_time(db))
+        principal = locked_authority(db, actor)
     else:
         principal = principal_for_subject(actor)
     payment = db.get(PaymentRecord, request_id)
@@ -377,7 +370,7 @@ def check_dispatch_authority(db, tx):
         db.query(PolicyRecord)
         .filter_by(agent_id=tx.agent_id, active=True)
         .populate_existing()
-        .with_for_update()
+        .with_for_update(read=True)
         .first()
     )
     bound_policy = payment.authorization_policy_id or decision.policy_id
@@ -388,7 +381,7 @@ def check_dispatch_authority(db, tx):
         if decision.human_override == "APPROVE"
         else ("admin", "owner", "agent")
     )
-    if principal.role not in roles or not principal.permits_agent(tx.agent_id, db):
+    if principal.role not in roles or not principal.permits_policy(current):
         return "Authorizing credential no longer permits this agent"
     return None
 

@@ -29,6 +29,17 @@ class Principal:
         if self.role not in roles:
             raise HTTPException(403, "Insufficient permissions")
 
+    def permits_policy(self, row):
+        """Check scope against an active policy row already read from the database."""
+        if self.role == "admin":
+            return True
+        if self.role == "agent":
+            if row.agent_id not in self.agent_ids:
+                return False
+            if not self.owner_id:
+                return not row.owner_human_id.startswith("orgteam:")
+        return row.owner_human_id == self.owner_id
+
     def permits_agent(self, agent_id, db):
         if self.role == "admin":
             return True
@@ -107,6 +118,19 @@ def principal_from_row(row, *, now):
     return Principal(
         row.subject, row.role, row.owner_id, tuple(row.agent_ids), row.version
     )
+
+
+def locked_authority(db, subject):
+    """Share read access until commit. Credential changes still require exclusivity."""
+    row = (
+        db.query(ServiceCredential)
+        .filter_by(subject=subject)
+        .populate_existing()
+        .with_for_update(read=True)
+        .first()
+    )
+    # Check expiry after acquiring the lock, including any wait behind rotation.
+    return principal_from_row(row, now=processing_time(db))
 
 
 def principal_for_subject(subject, db=None):
