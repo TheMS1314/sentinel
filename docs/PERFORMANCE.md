@@ -38,7 +38,7 @@ The isolated Compose acceptance script preserves its 24-request concurrent HTTP 
 
 ### Authenticated HTTP authorization and recovery
 
-The containers job in `.github/workflows/sentinel-ci.yml` runs `python scripts/container_acceptance.py` on a fresh, disposable CI Compose stack. Follow that job's setup and teardown in a clean checkout. The script requires `SENTINEL_ACCEPTANCE=1` and a unique `sentinel-ci-*` project. It stops dependencies, changes dispatch controls and writes synthetic credentials and financial records. Both backends must use mock Razorpay.
+The containers job in `.github/workflows/sentinel-ci.yml` runs `python scripts/container_acceptance.py` on a fresh, disposable CI Compose stack. Follow that job's setup and teardown in a clean checkout. The script requires `SENTINEL_ACCEPTANCE=1` and a unique `sentinel-ci-*` project. It stops dependencies, changes dispatch controls and writes synthetic credentials and financial records. Both backends must use mock Razorpay. The CI overlay enables startup heap freezing on both replicas.
 
 The mixed test uses four scoped agent credentials, separate owners and merchants, and eight client slots through Nginx. Invalid credentials must return 401 and cross-agent submissions 403 without writes. The test checks each subject's Redis quota bucket. One in five purchases exceeds the 1,000 INR limit. Other purchases cost 1 INR and exercise the normal dispatch path to the in-process mock.
 

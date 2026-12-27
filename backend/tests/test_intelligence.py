@@ -449,3 +449,25 @@ def test_evidence_requires_future_aware_expiry():
             evidence="x",
             expires_at=datetime.now(),
         )
+
+
+def test_dispatch_reads_transaction_once_and_skips_unlimited_window(db):
+    from sqlalchemy import event
+
+    req, worker = pending(db, make_policy(db))
+    db.add(DispatchGuard(id=1, frozen=False, reason="No caps", updated_by="admin"))
+    db.commit()
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.lower().split()))
+
+    event.listen(db.bind, "before_cursor_execute", record)
+    try:
+        result = SentinelOrchestrator.dispatch_payment(worker, req.request_id)
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record)
+    assert result["status"] == "mock"
+    assert sum(" from transactions " in sql for sql in statements) == 1
+    assert not any(" from dispatch_claims " in sql for sql in statements)
+    assert db.get(DispatchClaim, req.request_id).amount_paise == 2929

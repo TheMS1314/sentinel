@@ -213,6 +213,8 @@ def dispatch_permission(db, payment):
         return None  # Compatibility: no network-wide limits configured yet.
     if row.frozen:
         return "Payment dispatch is frozen: " + row.reason
+    if row.max_dispatches is None and row.max_amount_paise is None:
+        return None
     now = processing_time(db)
     count, total = (
         db.query(
@@ -234,26 +236,21 @@ def dispatch_permission(db, payment):
     return None
 
 
-def confirmed_dispatch_threat(db, request_id):
-    from app.models.db import DecisionRecord, MerchantIdentity
+def confirmed_dispatch_threat(db, tx):
+    from app.models.db import MerchantIdentity
 
-    row = (
-        db.query(TransactionRecord, DecisionRecord.policy_snapshot)
-        .join(DecisionRecord, DecisionRecord.request_id == TransactionRecord.request_id)
-        .filter(TransactionRecord.request_id == request_id)
-        .first()
-    )
-    if not row or not row[1]:
+    snapshot = tx.decision.policy_snapshot
+    if not snapshot:
         return None
-    if row[0].merchant_id:
-        identity = db.get(MerchantIdentity, row[0].merchant_id)
+    if tx.merchant_id:
+        identity = db.get(MerchantIdentity, tx.merchant_id)
         domain = identity.domain if identity else None
     else:
         profile = (
             db.query(MerchantRiskProfile)
             .filter_by(
-                owner_id=row[1]["owner_human_id"],
-                merchant_key=merchant_key(row[0].merchant_name),
+                owner_id=snapshot["owner_human_id"],
+                merchant_key=merchant_key(tx.merchant_name),
                 source="operator",
             )
             .first()
@@ -275,7 +272,25 @@ def confirmed_dispatch_threat(db, request_id):
     return None
 
 
+def dispatch_context(db, request_id):
+    # Load the durable request and decision once per claim under GUARD_LOCK.
+    # Refresh any identity-map entries left over from authorization.
+    from sqlalchemy.orm import joinedload
+
+    return (
+        db.query(TransactionRecord)
+        .options(joinedload(TransactionRecord.decision))
+        .populate_existing()
+        .filter_by(request_id=request_id)
+        .one()
+    )
+
+
 def dispatch_authority(db, request_id):
+    return check_dispatch_authority(db, dispatch_context(db, request_id))
+
+
+def check_dispatch_authority(db, tx):
     """An authorization cannot outlive revoked credentials or a replaced policy."""
     import os
     from app.core.auth import (
@@ -283,23 +298,18 @@ def dispatch_authority(db, request_id):
         database_authority,
         principal_from_row,
     )
-    from app.models.db import DecisionRecord, PaymentRecord, ServiceCredential
+    from app.models.db import PaymentRecord, ServiceCredential
 
     from app.core.providers import assessment
     from app.models.db import MerchantIdentity
 
-    bound_tx = db.query(TransactionRecord).filter_by(request_id=request_id).one()
-    merchant = (
-        db.get(MerchantIdentity, bound_tx.merchant_id) if bound_tx.merchant_id else None
-    )
+    request_id = tx.request_id
+    decision = tx.decision
+    if decision is None:
+        return "Missing authorization decision"
+    merchant = db.get(MerchantIdentity, tx.merchant_id) if tx.merchant_id else None
     if any(r["hold"] for r in assessment(db, merchant)):
         return "Provider evidence is not current and acceptable for dispatch"
-    tx, decision = (
-        db.query(TransactionRecord, DecisionRecord)
-        .join(DecisionRecord, DecisionRecord.request_id == TransactionRecord.request_id)
-        .filter(TransactionRecord.request_id == request_id)
-        .one()
-    )
     actor = (
         decision.resolved_by
         if decision.human_override == "APPROVE"
