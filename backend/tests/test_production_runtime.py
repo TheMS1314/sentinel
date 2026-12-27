@@ -682,3 +682,38 @@ def test_dispatch_preserves_winning_order_and_audit_reference(db, winner):
     assert (payment.state, payment.order_id, payment.error) == (winner, order, None)
     decision = db.query(DecisionRecord).filter_by(request_id=req.request_id).one()
     assert (decision.razorpay_status, decision.razorpay_ref) == (winner, order)
+
+
+@pytest.mark.parametrize("status", ["created", "mock", "failed", "unknown"])
+def test_dispatch_result_updates_payment_and_audit_together(db, status):
+    req, worker = pending(db, make_policy(db))
+    ref = "order_" + uuid.uuid4().hex if status in ("created", "mock") else None
+    worker.gateway.create_order = MagicMock(
+        return_value={"status": status, "order_id": ref}
+    )
+    result = SentinelOrchestrator.dispatch_payment(worker, req.request_id)
+    assert result == {"status": status, "order_id": ref}
+    with SessionLocal() as other:
+        payment = other.get(PaymentRecord, req.request_id)
+        decision = (
+            other.query(DecisionRecord).filter_by(request_id=req.request_id).one()
+        )
+        assert (payment.state, payment.order_id) == (status, ref)
+        assert (decision.razorpay_status, decision.razorpay_ref) == (status, ref)
+
+
+def test_missing_audit_rolls_back_gateway_result(db):
+    req, worker = pending(db, make_policy(db))
+
+    def lose_decision(*args):
+        # Inject the missing decision inside the transaction that must roll back.
+        db.query(DecisionRecord).filter_by(request_id=req.request_id).delete()
+        return {"status": "created", "order_id": "order_" + uuid.uuid4().hex}
+
+    worker.gateway.create_order = lose_decision
+    with pytest.raises(RuntimeError, match="no matching audit"):
+        SentinelOrchestrator.dispatch_payment(worker, req.request_id)
+    payment = db.get(PaymentRecord, req.request_id)
+    assert payment.state == "processing" and payment.order_id is None
+    assert db.get(DispatchClaim, req.request_id) is not None
+    assert db.query(DecisionRecord).filter_by(request_id=req.request_id).one()

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+from sqlalchemy import bindparam, select
 from fastapi import Request, HTTPException
 from app.models.db import SessionLocal, BrowserSession, ServiceCredential
 from app.core.intelligence import processing_time, utc
@@ -130,15 +131,20 @@ def _current_principal(db, row):
     return principal_from_row(row, now=now)
 
 
+_CREDENTIAL_BY_KEY = select(ServiceCredential).where(
+    ServiceCredential.key_hash == bindparam("fingerprint")
+)
+_LOCKED_AUTHORITY = (
+    select(ServiceCredential)
+    .where(ServiceCredential.subject == bindparam("actor"))
+    .execution_options(populate_existing=True)
+    .with_for_update(read=True)
+)
+
+
 def locked_authority(db, subject):
     """Share read access until commit. Credential changes still require exclusivity."""
-    row = (
-        db.query(ServiceCredential)
-        .filter_by(subject=subject)
-        .populate_existing()
-        .with_for_update(read=True)
-        .first()
-    )
+    row = db.scalar(_LOCKED_AUTHORITY, {"actor": subject})
     return _current_principal(db, row)
 
 
@@ -163,9 +169,7 @@ def principal_for_subject(subject, db=None):
 def principal_for_fingerprint(fingerprint, db=None):
     if database_authority():
         with SessionLocal() if db is None else nullcontext(db) as session:
-            row = (
-                session.query(ServiceCredential).filter_by(key_hash=fingerprint).first()
-            )
+            row = session.scalar(_CREDENTIAL_BY_KEY, {"fingerprint": fingerprint})
             return _current_principal(session, row)
     for item in credentials():
         if hmac.compare_digest(digest(item["key"]), fingerprint):
