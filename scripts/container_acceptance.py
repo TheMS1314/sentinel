@@ -93,6 +93,12 @@ def check(name, condition):
     print(name + ": pass", flush=True)
 
 
+if sys.argv[1:] not in ([], ["--http-pilot"]):
+    raise SystemExit("Usage: container_acceptance.py [--http-pilot]")
+pilot = bool(sys.argv[1:])
+if pilot and compose("port", "nginx", "8080").strip() != b"127.0.0.1:8000":
+    raise SystemExit("Pilot requires this Compose project's loopback gateway")
+
 wait_ready()
 for replica in ("backend1", "backend2"):
     compose(
@@ -115,6 +121,56 @@ policy = {
     "time_window_start": 0,
     "time_window_end": 23,
 }
+
+
+def purchase(rid=None):
+    return {
+        "request_id": rid or "req_" + uuid.uuid4().hex,
+        "agent_id": agent,
+        "merchant_name": "AcceptanceShop",
+        "merchant_category": "grocery",
+        "amount": 1,
+        "stated_intent": "buy weekly groceries",
+    }
+
+
+if pilot:
+    existing = compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-XAt",
+        "-U",
+        "sentinel",
+        "-d",
+        "sentinel",
+        "-c",
+        "SELECT EXISTS(SELECT FROM transactions)",
+    )
+    if existing.strip() != b"f":
+        raise SystemExit("HTTP pilot requires a fresh transaction database")
+    destination = ROOT / "artifacts" / "http-pilot.json"
+    destination.parent.mkdir(exist_ok=True)
+
+    def checkpoint(data):
+        tmp = destination.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(destination)
+
+    checkpoint({"profile": "pilot", "status": "incomplete", "stages": {}})
+    result = http_authorization.run(
+        http,
+        compose,
+        wait_ready,
+        policy,
+        purchase,
+        profile="pilot",
+        checkpoint=checkpoint,
+    )
+    check("http_pilot", http_authorization.meets_target(result))
+    sys.exit(0)
+
 check("policy_create", http("/api/policies", policy)[0] == 200)
 
 
@@ -186,17 +242,6 @@ def check_shadow():
 
 
 check_shadow()
-
-
-def purchase(rid=None):
-    return {
-        "request_id": rid or "req_" + uuid.uuid4().hex,
-        "agent_id": agent,
-        "merchant_name": "AcceptanceShop",
-        "merchant_category": "grocery",
-        "amount": 1,
-        "stated_intent": "buy weekly groceries",
-    }
 
 
 req = purchase()

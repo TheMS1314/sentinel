@@ -1,0 +1,34 @@
+name: HTTP authorization pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  http-pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      COMPOSE_PROJECT_NAME: sentinel-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      SENTINEL_ACCEPTANCE: '1'
+      COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: |
+          mkdir -p artifacts/alert-certs
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout artifacts/alert-certs/server.key -out artifacts/alert-certs/server.crt -days 1 -subj '/CN=alerts' -addext 'subjectAltName=DNS:alerts'
+          python scripts/setup_dev.py
+          echo 'SENTINEL_RATE_LIMIT_REQUESTS=5000' >> backend/.env
+          docker compose config --quiet
+          docker compose up -d --build
+      - run: python scripts/container_acceptance.py --http-pilot
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: http-pilot
+          path: artifacts/http-pilot.json
+          if-no-files-found: warn
+      - run: docker compose down --volumes --remove-orphans
+        if: always()

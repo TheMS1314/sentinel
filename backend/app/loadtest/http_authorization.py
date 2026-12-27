@@ -8,6 +8,11 @@ import uuid
 
 from app.loadtest.paced import measure
 
+PROFILES = {
+    "short": (("steady", 20, 5), ("burst", 40, 2)),
+    "pilot": (("steady", 20, 1800), ("burst", 100, 60)),
+}
+
 EVALUATE = "/api/transactions/evaluate"
 
 # Read the durable result independently of the HTTP response. Retain every
@@ -72,12 +77,42 @@ def verify(rows, expected):
             raise AssertionError("HTTP payment, claim or journal mismatch")
 
 
-def run(http, compose, wait_ready, policy, purchase):
+def meets_target(report):
+    """Capacity requires complete stages and all recovery evidence."""
+    profile = PROFILES[report["profile"]]
+    scheduled = sum(rate * seconds for _, rate, seconds in profile)
+    return (
+        all(
+            report["stages"].get(name, {}).get("meets_target", False)
+            for name, _, _ in profile
+        )
+        and report.get("reconciled_requests") == scheduled + 8
+        and report.get("mock_orders") == scheduled * 4 // 5 + 8
+        and report.get("redis_rejections") == report.get("recovered_orders") == 4
+        and report.get("replays") == 8
+    )
+
+
+def run(
+    http, compose, wait_ready, policy, purchase, *, profile="short", checkpoint=None
+):
+    stages = PROFILES[profile]
+    if profile == "pilot":
+        # Leave room for every arrival and recovery submission, even if
+        # all are made within the policy's 24-hour velocity window.
+        policy = dict(policy, velocity_max_count=100000)
+
     prefix = "bench_" + uuid.uuid4().hex[:16] + "_"
     agents = [prefix + str(i) for i in range(4)]
     keys = {}
     expected = {}
-    report = {"agents": len(agents), "gateway": "mock", "stages": {}}
+    report = {
+        "profile": profile,
+        "agents": len(agents),
+        "gateway": "mock",
+        "stages": {},
+        "status": "incomplete",
+    }
 
     def require(status, result):
         if result[0] != status:
@@ -107,9 +142,9 @@ def run(http, compose, wait_ready, policy, purchase):
         )
         keys[agent] = issued["credential"]
 
-    def request(agent, blocked=False):
+    def request(agent, blocked=False, *, recovery=False):
         return dict(
-            purchase(prefix + uuid.uuid4().hex),
+            purchase(prefix + ("recovery_" if recovery else "") + uuid.uuid4().hex),
             agent_id=agent,
             merchant_name="Market " + agent,
             amount=1001 if blocked else 1,
@@ -142,18 +177,37 @@ def run(http, compose, wait_ready, policy, purchase):
     require(401, http(EVALUATE, request(agents[0]), key="invalid-fixture-key"))
     require(403, http(EVALUATE, request(agents[1]), key=keys[agents[0]]))
     verify(snapshot(compose, prefix), expected)
-    for label, rate, seconds in [("steady", 20, 5), ("burst", 40, 2)]:
+    for label, rate, seconds in stages:
         # Rotate the blocked request across agents every five arrivals.
         bodies = [request(agents[i % 4], i % 5 == 4) for i in range(rate * seconds)]
-        metrics = measure(
-            lambda i: submit(bodies[i]), rate=rate, seconds=seconds, workers=8
-        )
+        # Keep only admitted IDs for reconciliation. The driver still
+        # counts every scheduled index, including late and saturated drops.
+        started = bytearray(len(bodies))
+
+        def offer(index):
+            started[index] = 1
+            return submit(bodies[index])
+
+        metrics = measure(offer, rate=rate, seconds=seconds, workers=8)
         report["stages"][label] = metrics
         print("HTTP_AUTHORIZATION", label, json.dumps(metrics), flush=True)
-        if not metrics["complete"]:
-            raise AssertionError("Incomplete HTTP authorization stage")
-        for body in bodies:
-            record(body)
+        if checkpoint:
+            checkpoint(report)
+        if sum(started) != metrics["started"]:
+            raise AssertionError("HTTP admission count mismatch")
+        for body, admitted in zip(bodies, started, strict=True):
+            if admitted:
+                record(body)
+        if profile == "short":
+            if not metrics["complete"]:
+                raise AssertionError("Incomplete HTTP authorization stage")
+            verify(snapshot(compose, prefix), expected)
+
+    # Keep the database hot between pilot stages. Never count a failed
+    # submission as a successful authorization, even if a write survived.
+    if any(stage["failed"] for stage in report["stages"].values()):
+        raise AssertionError("HTTP authorization response failure")
+    if profile == "pilot":
         verify(snapshot(compose, prefix), expected)
 
     for agent in agents:
@@ -164,11 +218,23 @@ def run(http, compose, wait_ready, policy, purchase):
 
     # Reuse exactly the rejected IDs after recovery. No automatic retries in
     # timed stages. All outage checks and recovery durations are separate.
-    rejected = [request(agent) for agent in agents]
+    recovery_prefix = prefix + "recovery_"
+
+    def verify_recovery():
+        verify(
+            snapshot(compose, recovery_prefix),
+            {
+                rid: value
+                for rid, value in expected.items()
+                if rid.startswith(recovery_prefix)
+            },
+        )
+
+    rejected = [request(agent, recovery=True) for agent in agents]
     compose("stop", "redis")
     try:
         wave(rejected, "unavailable")
-        verify(snapshot(compose, prefix), expected)
+        verify_recovery()
     finally:
         start = time.monotonic()
         compose("start", "redis")
@@ -179,7 +245,7 @@ def run(http, compose, wait_ready, policy, purchase):
     )
     for body in rejected:
         record(body)
-    verify(snapshot(compose, prefix), expected)
+    verify_recovery()
 
     # Let the real outbox recover without a client resubmission.
     guard = require(200, http("/api/risk/overview"))["guard"]
@@ -199,19 +265,19 @@ def run(http, compose, wait_ready, policy, purchase):
             ),
         )
 
-    held = [request(agent) for agent in agents]
+    held = [request(agent, recovery=True) for agent in agents]
     frozen = freeze(guard["version"], True)
     try:
         wave(held, "APPROVE")
         for body in held:
             record(body, "pending")
-        verify(snapshot(compose, prefix), expected)
+        verify_recovery()
     finally:
         start = time.monotonic()
         freeze(frozen["version"], False)
     ids = {body["request_id"] for body in held}
     while True:
-        rows = snapshot(compose, prefix)
+        rows = snapshot(compose, recovery_prefix)
         if {row[0] for row in rows if row[4] == "mock"} >= ids:
             break
         if time.monotonic() - start > 30:
@@ -220,9 +286,10 @@ def run(http, compose, wait_ready, policy, purchase):
     report["resume_to_mock_orders_ms"] = round((time.monotonic() - start) * 1000, 3)
     for body in held:
         record(body)
-    verify(rows, expected)
+    verify_recovery()
     wave(held + rejected, "APPROVE")
-    verify(snapshot(compose, prefix), expected)
+    rows = snapshot(compose, prefix)
+    verify(rows, expected)
     report.update(
         redis_rejections=len(rejected),
         recovered_orders=len(held),
@@ -230,4 +297,7 @@ def run(http, compose, wait_ready, policy, purchase):
         reconciled_requests=len(rows),
         mock_orders=sum(row[4] == "mock" for row in rows),
     )
+    report["status"] = "passed" if meets_target(report) else "missed_target"
+    if checkpoint:
+        checkpoint(report)
     return report
