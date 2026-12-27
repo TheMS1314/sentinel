@@ -443,7 +443,7 @@ def test_one_claim_per_deadline(monkeypatch):
     monkeypatch.setattr(paced, "perf_counter", lambda: 0)
     slots = BoundedSemaphore(1)
     schedule = paced._Schedule(4, 1, slots, False)
-    assert schedule.claim(0, 0) == (0, 0)
+    assert schedule.claim(0, 0, secondary=True) == (0, 0)
     assert schedule.claim(0, 0) is None
     monkeypatch.setattr(paced, "perf_counter", lambda: 0.25)
     assert schedule.claim(1, 0.25) is None
@@ -453,6 +453,8 @@ def test_one_claim_per_deadline(monkeypatch):
     assert schedule.claim(2, 0.5) is None
     assert schedule.claim(3, 0.75) == (3, 0.75)
     assert schedule.result()[1][1:3] == (1, 1)
+    assert schedule.backup_claims == 1
+    assert schedule.max_lag == 0.25
 
 
 def test_paired_clock_and_pool_warmup(monkeypatch):

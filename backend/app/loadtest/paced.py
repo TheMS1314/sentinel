@@ -55,13 +55,17 @@ class _Schedule:
         self.stop_on_drop = stop_on_drop
         self.index = self.late = self.saturated = 0
         self.first_drop = None
+        self.backup_claims = 0
+        self.max_lag = 0.0
         self.start = perf_counter()
 
-    def claim(self, i, due):
+    def claim(self, i, due, secondary=False):
         if i != self.index:
             return None
         self.index += 1
         lag = perf_counter() - due
+        self.max_lag = max(self.max_lag, lag)
+        self.backup_claims += int(secondary)
         if lag >= 1 / self.rate:
             self.late += 1
         elif not self.slots.acquire(False):
@@ -75,7 +79,14 @@ class _Schedule:
         return None
 
     def result(self):
-        return None, (self.start, self.late, self.saturated, self.first_drop)
+        return None, (
+            self.start,
+            self.late,
+            self.saturated,
+            self.first_drop,
+            self.backup_claims,
+            self.max_lag,
+        )
 
 
 def _wait_until(due, poll):
@@ -119,9 +130,11 @@ def _paired_clock(sender, cpu, backup, *args):
                 if i >= schedule.count:
                     return
             due = schedule.start + i / schedule.rate
-            _wait_until(due + 0.001 if secondary else due, 0 if secondary else 0.0005)
+            # Sleeping releases the GIL. A preempted busy poll would also
+            # prevent the other timer from claiming the current deadline.
+            _wait_until(due + 0.001 if secondary else due, 0)
             with lock:
-                message = schedule.claim(i, due)
+                message = schedule.claim(i, due, secondary)
                 if message:
                     sender.send(message)
 
@@ -241,7 +254,7 @@ def measure(
         clock = _isolated_clock if isolated else _clock
         for i, value in clock(rate, seconds, slots, stop_on_drop):
             if i is None:
-                start, late, saturated, first_drop = value
+                start, late, saturated, first_drop, backup_claims, max_lag = value
                 continue
             pending.append(pool.submit(invoke, i, value))
             if len(pending) >= 2 * workers:
@@ -268,6 +281,8 @@ def measure(
         workers=workers,
         isolated_clock=isolated,
         warmed_pool=warm_connection is not None,
+        backup_claims=backup_claims,
+        max_clock_lag_ms=round(max_lag * 1000, 3),
         dropped_late=late,
         dropped_saturated=saturated,
         first_drop=first_drop,
