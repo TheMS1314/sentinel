@@ -67,3 +67,117 @@ def test_mismatched_orders_are_rejected(index, value):
     row[index] = value
     with pytest.raises(AssertionError):
         verify([row], {"a": ("agent", "actor", "APPROVE", "mock")})
+
+
+def test_unknown_profile_has_no_side_effects():
+    from app.loadtest.http_authorization import run
+
+    with pytest.raises(KeyError):
+        run(None, None, None, {}, None, profile="unknown")
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
+    """Exercise admission bookkeeping with a fake clock and synthetic evidence."""
+    import json
+    from app.loadtest import http_authorization as workload
+
+    agents = {}
+    rows = {}
+    online = True
+    frozen = False
+    calls = []
+    checkpoints = []
+
+    def http(path, body=None, key=None):
+        nonlocal frozen
+        if path == "/api/policies":
+            assert body["velocity_max_count"] > 10502
+            return 200, {}
+        if path == "/api/credentials":
+            (agent,) = body["agent_ids"]
+            token = "private-" + agent
+            agents[token] = agent
+            return 200, {"credential": token}
+        if path == "/api/risk/overview":
+            return 200, {"guard": {"version": 0, "frozen": frozen}}
+        if path == "/api/risk/guard":
+            frozen = body["frozen"]
+            if not frozen:
+                for row in rows.values():
+                    if row[4] == "pending":
+                        row[4] = "mock"
+                        row[6:8] = ["mock_order_" + row[0], 100]
+                        row[8].append(["mock", "mock", "reserved", 100])
+            return 200, {"version": body["expected_version"] + 1}
+        assert path == workload.EVALUATE
+        if key not in agents:
+            return 401, {}
+        agent = agents[key]
+        if body["agent_id"] != agent:
+            return 403, {}
+        if not online:
+            return 503, {}
+        rid = body["request_id"]
+        blocked = body["amount"] > 1000
+        verdict = "BLOCK" if blocked else "APPROVE"
+        row = [rid, agent, "actor_" + agent, verdict, None, None, None, None, None]
+        if not blocked:
+            row[4:] = [
+                "pending",
+                100,
+                None,
+                None,
+                [["pending", "reserved", "available", 100]],
+            ]
+            if not frozen:
+                row[4] = "mock"
+                row[6:8] = ["mock_order_" + rid, 100]
+                row[8].append(["mock", "mock", "reserved", 100])
+        rows.setdefault(rid, row)
+        return 200, {"request_id": rid, "verdict": verdict}
+
+    def compose(command, *args):
+        nonlocal online
+        if command == "exec":
+            assert "ZCARD" in args
+            return b"1"
+        assert args == ("redis",)
+        online = command == "start"
+
+    def measure(offer, *, rate, seconds, workers):
+        calls.append((rate, seconds, workers))
+        for i in range(rate * seconds):
+            if drop and i == 1:
+                continue
+            assert offer(i) == ("BLOCK" if i % 5 == 4 else "APPROVE")
+        return dict(started=rate * seconds - int(drop), failed=0, meets_target=not drop)
+
+    monkeypatch.setattr(workload, "measure", measure)
+    monkeypatch.setattr(
+        workload,
+        "snapshot",
+        lambda _, prefix: [r for k, r in rows.items() if k.startswith(prefix)],
+    )
+    policy = {"velocity_max_count": 1000}
+    report = workload.run(
+        http,
+        compose,
+        lambda: None,
+        policy,
+        lambda rid: dict(request_id=rid),
+        profile="pilot",
+        checkpoint=lambda obj: checkpoints.append(json.dumps(obj)),
+    )
+    assert calls == [(20, 1800, 8), (100, 60, 8)]
+    assert len(agents) == 4 and policy == {"velocity_max_count": 1000}
+    assert report["reconciled_requests"] == 42008 - 2 * drop
+    assert report["mock_orders"] == 33608 - 2 * drop
+    assert report["status"] == ("missed_target" if drop else "passed")
+    assert [json.loads(s)["status"] for s in checkpoints] == [
+        "incomplete",
+        "incomplete",
+        report["status"],
+    ]
+    assert all("private-" not in s for s in checkpoints)
+    assert not workload.meets_target(dict(report, replays=0))

@@ -53,6 +53,41 @@ After timing, four concurrent submissions must return 503 with Redis stopped, le
 
 Read `timings.http_authorization` in the container-acceptance artifact. Recovery durations include Compose restart and readiness polling for Redis, or the resume call and database observation for the outbox. The timings exclude fault setup. The standard output also includes per-stage `HTTP_AUTHORIZATION` lines for incomplete runs.
 
+### Full HTTP pilot
+
+Run **HTTP authorization pilot** from the Actions tab to create a fresh Compose project and download the `http-pilot` artifact. Allow about 31 minutes for traffic plus build, reconciliation and recovery time. The manual workflow has a 50-minute limit. Normal pull request CI retains the short HTTP test.
+
+For a local run, start in a fresh disposable checkout with Python 3.12, Docker Compose, OpenSSL and port 8000 free. This procedure creates test credentials and removes the isolated project and volumes on exit. Discard the checkout after saving the JSON report.
+
+```bash
+(
+  set -eu
+  export COMPOSE_PROJECT_NAME="sentinel-ci-http-$(openssl rand -hex 8)"
+  export COMPOSE_FILE=docker-compose.yml:docker-compose.ci.yml
+  export SENTINEL_ACCEPTANCE=1
+  python3 scripts/setup_dev.py
+  echo 'SENTINEL_RATE_LIMIT_REQUESTS=5000' >> backend/.env
+  mkdir -p artifacts/alert-certs
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=alerts' \
+    -addext 'subjectAltName=DNS:alerts' -keyout artifacts/alert-certs/server.key \
+    -out artifacts/alert-certs/server.crt
+  trap 'docker compose down --volumes --remove-orphans' EXIT
+  docker compose up -d --build
+  python3 scripts/container_acceptance.py --http-pilot
+)
+```
+
+The pilot requires a loopback gateway, mock payment mode on both replicas and an empty transactions table. It runs the mixed workload directly, without the other acceptance drills. Four synthetic agents use a velocity ceiling of 100,000 and the existing daily and per-purchase limits. Redis quotas remain enabled. Eight client slots include HTTP and response processing. Each stage drains before the next, with no reset of transaction or payment history.
+
+| Stage | Rate | Duration | Scheduled | Expected approvals | Expected blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Steady | 20/s | 30 minutes | 36,000 | 28,800 | 7,200 |
+| Burst | 100/s | 60 seconds | 6,000 | 4,800 | 1,200 |
+
+The driver writes `artifacts/http-pilot.json` at the start, after each stage and after reconciliation. It reports late arrivals, occupied slots, invalid or failed responses, scheduled and service latency, and recovery times. No retries count toward the timed results. Dropped arrivals still fail capacity, while verification continues for the requests actually submitted. A response error or reconciliation failure leaves the report incomplete. Only a successful exit with `status=passed` establishes a pass.
+
+Both stages require zero drops, zero failures and scheduled p95 below 250 ms. The same Redis, outbox and replay drills add eight unique approvals outside the timed stages. Full success requires 42,008 reconciled requests and 33,608 mock orders. An internal PostgreSQL pilot result cannot establish HTTP capacity. This test uses local mock payments and excludes live network and settlement costs.
+
 ### Other dependency drills
 
 The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.
