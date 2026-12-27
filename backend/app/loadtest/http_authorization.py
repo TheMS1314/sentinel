@@ -1,0 +1,233 @@
+"""Mixed HTTP workload for the disposable Compose acceptance stack only."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import time
+import uuid
+
+from app.loadtest.paced import measure
+
+EVALUATE = "/api/transactions/evaluate"
+
+# Read the durable result independently of the HTTP response. Retain every
+# journal line in order so duplicate entries cannot disappear in an aggregate.
+SNAPSHOT = """
+SELECT json_build_array(t.request_id,t.agent_id,t.submitted_by,d.verdict,
+    p.state,p.amount_paise,p.order_id,c.amount_paise,
+    (SELECT json_agg(json_build_array(l.kind,l.debit,l.credit,l.amount_paise)
+                     ORDER BY l.id)
+     FROM ledger_transfers l WHERE l.request_id=t.request_id))
+FROM transactions t
+LEFT JOIN decisions d USING(request_id)
+LEFT JOIN payments p USING(request_id)
+LEFT JOIN dispatch_claims c USING(request_id)
+WHERE starts_with(t.request_id, :'prefix');
+"""
+
+
+def snapshot(compose, prefix):
+    data = compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-XAt",
+        "-U",
+        "sentinel",
+        "-d",
+        "sentinel",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-v",
+        "prefix=" + prefix,
+        input=SNAPSHOT.encode(),
+    )
+    return [json.loads(line) for line in data.splitlines()]
+
+
+def verify(rows, expected):
+    """Require exact request, subject, decision, dispatch and journal parity."""
+    if len(rows) != len(expected):
+        raise AssertionError("Unexpected number of persisted HTTP requests")
+    remaining = expected.copy()
+    for rid, agent, subject, verdict, state, amount, order, claim, journal in rows:
+        wanted = remaining.pop(rid, None)
+        if wanted != (agent, subject, verdict, state):
+            raise AssertionError("Unexpected identity, verdict or payment state")
+        financial = (None, None, None, None)
+        if state == "pending":
+            financial = (100, None, None, [["pending", "reserved", "available", 100]])
+        elif state == "mock":
+            financial = (
+                100,
+                "mock_order_" + rid,
+                100,
+                [
+                    ["pending", "reserved", "available", 100],
+                    ["mock", "mock", "reserved", 100],
+                ],
+            )
+        if (amount, order, claim, journal) != financial:
+            raise AssertionError("HTTP payment, claim or journal mismatch")
+
+
+def run(http, compose, wait_ready, policy, purchase):
+    prefix = "bench_" + uuid.uuid4().hex[:16] + "_"
+    agents = [prefix + str(i) for i in range(4)]
+    keys = {}
+    expected = {}
+    report = {"agents": len(agents), "gateway": "mock", "stages": {}}
+
+    def require(status, result):
+        if result[0] != status:
+            raise AssertionError(f"Expected HTTP {status}, got {result[0]}")
+        return result[1]
+
+    for agent in agents:
+        require(
+            200,
+            http(
+                "/api/policies",
+                dict(policy, agent_id=agent, owner_human_id="owner_" + agent),
+            ),
+        )
+        issued = require(
+            200,
+            http(
+                "/api/credentials",
+                dict(
+                    subject="actor_" + agent,
+                    action="create",
+                    expected_version=0,
+                    role="agent",
+                    agent_ids=[agent],
+                ),
+            ),
+        )
+        keys[agent] = issued["credential"]
+
+    def request(agent, blocked=False):
+        return dict(
+            purchase(prefix + uuid.uuid4().hex),
+            agent_id=agent,
+            merchant_name="Market " + agent,
+            amount=1001 if blocked else 1,
+        )
+
+    def record(body, state="mock"):
+        agent = body["agent_id"]
+        blocked = body["amount"] > 1000
+        expected[body["request_id"]] = (
+            agent,
+            "actor_" + agent,
+            "BLOCK" if blocked else "APPROVE",
+            None if blocked else state,
+        )
+
+    def submit(body):
+        status, result = http(EVALUATE, body, key=keys[body["agent_id"]])
+        if status in (429, 503):
+            return "throttled" if status == 429 else "unavailable"
+        if status != 200 or result.get("request_id") != body["request_id"]:
+            return "invalid"
+        wanted = "BLOCK" if body["amount"] > 1000 else "APPROVE"
+        return wanted if result.get("verdict") == wanted else "invalid"
+
+    def wave(bodies, outcome):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            if list(pool.map(submit, bodies)) != [outcome] * len(bodies):
+                raise AssertionError("Unexpected concurrent recovery response")
+
+    require(401, http(EVALUATE, request(agents[0]), key="invalid-fixture-key"))
+    require(403, http(EVALUATE, request(agents[1]), key=keys[agents[0]]))
+    verify(snapshot(compose, prefix), expected)
+    for label, rate, seconds in [("steady", 20, 5), ("burst", 40, 2)]:
+        # Rotate the blocked request across agents every five arrivals.
+        bodies = [request(agents[i % 4], i % 5 == 4) for i in range(rate * seconds)]
+        metrics = measure(
+            lambda i: submit(bodies[i]), rate=rate, seconds=seconds, workers=8
+        )
+        report["stages"][label] = metrics
+        print("HTTP_AUTHORIZATION", label, json.dumps(metrics), flush=True)
+        if not metrics["complete"]:
+            raise AssertionError("Incomplete HTTP authorization stage")
+        for body in bodies:
+            record(body)
+        verify(snapshot(compose, prefix), expected)
+
+    for agent in agents:
+        bucket = "sentinel:rate:" + sha256(("actor_" + agent).encode()).hexdigest()
+        count = compose("exec", "-T", "redis", "redis-cli", "ZCARD", bucket)
+        if int(count) < 1:
+            raise AssertionError("Missing agent Redis quota")
+
+    # Reuse exactly the rejected IDs after recovery. No automatic retries in
+    # timed stages. All outage checks and recovery durations are separate.
+    rejected = [request(agent) for agent in agents]
+    compose("stop", "redis")
+    try:
+        wave(rejected, "unavailable")
+        verify(snapshot(compose, prefix), expected)
+    finally:
+        start = time.monotonic()
+        compose("start", "redis")
+    wait_ready()
+    wave(rejected, "APPROVE")
+    report["redis_restart_to_approvals_ms"] = round(
+        (time.monotonic() - start) * 1000, 3
+    )
+    for body in rejected:
+        record(body)
+    verify(snapshot(compose, prefix), expected)
+
+    # Let the real outbox recover without a client resubmission.
+    guard = require(200, http("/api/risk/overview"))["guard"]
+    if guard["frozen"]:
+        raise AssertionError("Expected fresh dispatch guard")
+
+    def freeze(version, frozen):
+        return require(
+            200,
+            http(
+                "/api/risk/guard",
+                dict(
+                    expected_version=version,
+                    frozen=frozen,
+                    reason="HTTP benchmark dispatch drill",
+                ),
+            ),
+        )
+
+    held = [request(agent) for agent in agents]
+    frozen = freeze(guard["version"], True)
+    try:
+        wave(held, "APPROVE")
+        for body in held:
+            record(body, "pending")
+        verify(snapshot(compose, prefix), expected)
+    finally:
+        start = time.monotonic()
+        freeze(frozen["version"], False)
+    ids = {body["request_id"] for body in held}
+    while True:
+        rows = snapshot(compose, prefix)
+        if {row[0] for row in rows if row[4] == "mock"} >= ids:
+            break
+        if time.monotonic() - start > 30:
+            raise AssertionError("Payment outbox did not recover")
+        time.sleep(0.25)
+    report["resume_to_mock_orders_ms"] = round((time.monotonic() - start) * 1000, 3)
+    for body in held:
+        record(body)
+    verify(rows, expected)
+    wave(held + rejected, "APPROVE")
+    verify(snapshot(compose, prefix), expected)
+    report.update(
+        redis_rejections=len(rejected),
+        recovered_orders=len(held),
+        replays=len(held + rejected),
+        reconciled_requests=len(rows),
+        mock_orders=sum(row[4] == "mock" for row in rows),
+    )
+    return report
