@@ -18,7 +18,7 @@ from app.models.db import (
 )
 from app.core.rule_engine import RuleEngine, ESCALATE, result_to_decision
 from app.core.llm_reasoner import LLMReasoner
-from app.core.audit_logger import AuditLogger, write_time
+from app.core.audit_logger import AuditLogger
 from app.core.razorpay_gateway import RazorpayGateway
 from app.core.behavioral_baseline import BehavioralBaseline
 from app.core.risk_score import RiskScorer
@@ -90,6 +90,21 @@ def _claim_payment(db, payment):
             )
         )
     return changed
+
+
+_ACTIVE_POLICY = (
+    select(PolicyRecord)
+    .where(PolicyRecord.agent_id == bindparam("agent"), PolicyRecord.active)
+    .execution_options(populate_existing=True)
+)
+_REPLAY = select(TransactionRecord).where(
+    TransactionRecord.request_id == bindparam("replay_id")
+)
+
+
+def active_policy(db, agent_id):
+    # Re-execute on both sides of the agent lock, refreshing the identity map.
+    return db.scalar(_ACTIVE_POLICY, {"agent": agent_id})
 
 
 def decision_from_record(record):
@@ -259,13 +274,7 @@ class SentinelOrchestrator:
                     raise ConflictError(
                         "Job command expired before authorization; inspect durable request state"
                     )
-            current = (
-                self.db.query(PolicyRecord)
-                .filter_by(agent_id=request.agent_id, active=True)
-                .populate_existing()
-                .order_by(PolicyRecord.version.desc())
-                .first()
-            )
+            current = active_policy(self.db, request.agent_id)
             if current:
                 if principal is not None and not principal.permits_policy(current):
                     raise ConflictError(
@@ -276,11 +285,7 @@ class SentinelOrchestrator:
                 raise ConflictError(
                     "No active policy; authorization requires a current owner policy"
                 )
-            existing = (
-                self.db.query(TransactionRecord)
-                .filter_by(request_id=request.request_id)
-                .first()
-            )
+            existing = self.db.scalar(_REPLAY, {"replay_id": request.request_id})
             if existing:
                 if (existing.scenario_tag or "") != (scenario_tag or ""):
                     raise ConflictError(
@@ -532,23 +537,9 @@ class SentinelOrchestrator:
         # A concurrent capture or reconciliation wins even if it commits while
         # this update is waiting. Recovery may have marked a slow call unknown.
         order_id = result.get("order_id")
-        changed = self.db.execute(
-            update(PaymentRecord)
-            .where(
-                PaymentRecord.request_id == request_id,
-                PaymentRecord.state.in_(("processing", "unknown")),
-            )
-            .values(
-                state=status,
-                order_id=order_id,
-                updated_at=write_time(self.db),
-                error=result.get("error"),
-            )
-            .execution_options(synchronize_session=False)
-        ).rowcount
-        if changed:
-            self.audit.update_razorpay_status(request_id, status, order_id)
-        else:
+        if not self.audit.record_dispatch_result(
+            request_id, status, order_id, result.get("error")
+        ):
             status, order_id = (
                 self.db.query(PaymentRecord.state, PaymentRecord.order_id)
                 .filter_by(request_id=request_id)

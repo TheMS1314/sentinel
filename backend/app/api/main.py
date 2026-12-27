@@ -54,7 +54,7 @@ from app.core.locking import agent_transaction
 from app.core.audit_logger import AuditLogger
 from app.core.intelligence import processing_time
 from app.core.validation import paise
-from app.core.orchestrator import SentinelOrchestrator, ConflictError
+from app.core.orchestrator import SentinelOrchestrator, ConflictError, active_policy
 from app.core.approvals import progress as approval_progress
 from app.core.schemas import (
     PolicyIn,
@@ -894,9 +894,7 @@ def evaluate_transaction(
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "agent")
-    current = (
-        db.query(PolicyRecord).filter_by(agent_id=body.agent_id, active=True).first()
-    )
+    current = active_policy(db, body.agent_id)
     if current is None:
         require_agent(principal, body.agent_id, db)
         raise HTTPException(404, "No active policy for this agent")

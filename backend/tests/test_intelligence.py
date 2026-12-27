@@ -474,6 +474,14 @@ def test_dispatch_reads_transaction_once_and_skips_unlimited_window(db):
     assert sum(" from transactions " in sql for sql in statements) == 1
     assert not any(" from payments " in sql for sql in statements)
     assert any(" join payments " in sql for sql in statements)
+    if engine.dialect.name == "postgresql":
+        assert (
+            sum(
+                "update payments " in sql and "update decisions " in sql
+                for sql in statements
+            )
+            == 1
+        )
     assert not any(" from dispatch_claims " in sql for sql in statements)
     assert db.get(DispatchClaim, req.request_id).amount_paise == 2929
 

@@ -99,6 +99,38 @@ _RAW_ATTEMPTS = _attempt_count(False)
 _CONTEXT = {interior: _projected_context(interior) for interior in (False, True)}
 
 
+# The decision update is driven solely by rows that won the payment transition.
+# A capture or reconciliation that finished first leaves both records untouched.
+_PAYMENT_RESULT = (
+    update(PaymentRecord.__table__)
+    .where(
+        PaymentRecord.request_id == bindparam("dispatch_id"),
+        PaymentRecord.state.in_(("processing", "unknown")),
+    )
+    .values(
+        state=bindparam("outcome"),
+        order_id=bindparam("reference"),
+        error=bindparam("failure"),
+    )
+)
+_APPLIED = (
+    _PAYMENT_RESULT.values(updated_at=func.clock_timestamp())
+    .returning(PaymentRecord.request_id, PaymentRecord.state, PaymentRecord.order_id)
+    .cte("applied")
+)
+_RECORDED = (
+    update(DecisionRecord.__table__)
+    .where(DecisionRecord.request_id == _APPLIED.c.request_id)
+    .values(razorpay_status=_APPLIED.c.state, razorpay_ref=_APPLIED.c.order_id)
+    .returning(DecisionRecord.request_id)
+    .cte("recorded")
+)
+_RECORD_RESULT = select(
+    select(_APPLIED.c.request_id).exists(),
+    select(_RECORDED.c.request_id).exists(),
+)
+
+
 def write_time(db):
     """Stamp the write in PostgreSQL without a separate clock round trip."""
     return (
@@ -196,16 +228,40 @@ class AuditLogger:
         self.db.flush()
         return record
 
+    def record_dispatch_result(self, request_id, status, order_id, error):
+        """Return whether the gateway response won the conditional write."""
+        params = dict(
+            dispatch_id=request_id, outcome=status, reference=order_id, failure=error
+        )
+        if self.db.bind.dialect.name == "postgresql":
+            changed, recorded = self.db.execute(_RECORD_RESULT, params).one()
+        else:
+            # SQLite cannot update two tables via a CTE. Keep the same transaction.
+            changed = (
+                self.db.execute(
+                    _PAYMENT_RESULT.values(updated_at=write_time(self.db)), params
+                ).rowcount
+                == 1
+            )
+            recorded = changed and self.update_razorpay_status(
+                request_id, status, order_id
+            )
+        if changed != recorded:
+            self.db.rollback()
+            raise RuntimeError("Payment result has no matching audit decision")
+        return changed
+
     def update_razorpay_status(
         self, request_id: str, status: str, ref: str | None = None
     ):
-        self.db.execute(
+        result = self.db.execute(
             update(DecisionRecord)
             .where(DecisionRecord.request_id == request_id)
             .values(razorpay_status=status, razorpay_ref=ref)
             .execution_options(synchronize_session="evaluate")
         )
         self.db.flush()
+        return result.rowcount == 1
 
     def resolve_hold(self, request_id: str, human_verdict: str):
         """Human resolves a HOLD (HITL) -- APPROVE or BLOCK, recorded distinctly

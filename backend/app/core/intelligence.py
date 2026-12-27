@@ -2,11 +2,13 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import func, text
+from sqlalchemy import bindparam, func, select, text
+from sqlalchemy.orm import joinedload
 from app.core.locking import agent_transaction
 from app.core.validation import merchant_key
 from app.models.db import (
     MerchantRiskProfile,
+    PaymentRecord,
     ThreatIndicator,
     TransactionRecord,
     PolicyRecord,
@@ -52,6 +54,15 @@ def control_event(db, actor, kind, entity, before, after):
     )
 
 
+_PROFILE = select(MerchantRiskProfile).where(
+    MerchantRiskProfile.owner_id == bindparam("owner"),
+    MerchantRiskProfile.merchant_key == bindparam("merchant"),
+)
+_OPERATOR_DOMAIN = _PROFILE.with_only_columns(MerchantRiskProfile.domain).where(
+    MerchantRiskProfile.source == "operator"
+)
+
+
 def _assess_profiles(db, policy, request):
     """Additional signals can restrict authority, never expand it.
 
@@ -60,13 +71,12 @@ def _assess_profiles(db, policy, request):
     """
     now = processing_time(db)
     signals = []
-    profile = (
-        db.query(MerchantRiskProfile)
-        .filter_by(
-            owner_id=policy.owner_human_id,
-            merchant_key=merchant_key(request.merchant_name),
-        )
-        .first()
+    profile = db.scalar(
+        _PROFILE,
+        {
+            "owner": policy.owner_human_id,
+            "merchant": merchant_key(request.merchant_name),
+        },
     )
     vendor = {
         "status": "unknown",
@@ -204,11 +214,30 @@ def _assess_profiles(db, policy, request):
     }
 
 
+_GUARD = (
+    select(DispatchGuard)
+    .where(DispatchGuard.id == 1)
+    .execution_options(populate_existing=True)
+)
+_DISPATCH = (
+    select(TransactionRecord, PaymentRecord)
+    .join(PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id)
+    .options(joinedload(TransactionRecord.decision))
+    .execution_options(populate_existing=True)
+    .where(TransactionRecord.request_id == bindparam("dispatch_id"))
+)
+_LOCKED_POLICY = (
+    select(PolicyRecord.agent_id, PolicyRecord.owner_human_id, PolicyRecord.policy_id)
+    .where(PolicyRecord.agent_id == bindparam("agent"), PolicyRecord.active)
+    .with_for_update(read=True)
+)
+
+
 @contextmanager
 def dispatch_transaction(db, request_id):
     """Exclude control changes until commit, including creation of the first guard."""
     with agent_transaction(db, GUARD_LOCK, shared=True):
-        guard = db.query(DispatchGuard).filter_by(id=1).populate_existing().first()
+        guard = db.scalar(_GUARD)
         capped = guard is not None and (
             guard.max_dispatches is not None or guard.max_amount_paise is not None
         )
@@ -269,16 +298,13 @@ def confirmed_dispatch_threat(db, tx):
         identity = db.get(MerchantIdentity, tx.merchant_id)
         domain = identity.domain if identity else None
     else:
-        profile = (
-            db.query(MerchantRiskProfile)
-            .filter_by(
-                owner_id=snapshot["owner_human_id"],
-                merchant_key=merchant_key(tx.merchant_name),
-                source="operator",
-            )
-            .first()
+        domain = db.scalar(
+            _OPERATOR_DOMAIN,
+            {
+                "owner": snapshot["owner_human_id"],
+                "merchant": merchant_key(tx.merchant_name),
+            },
         )
-        domain = profile.domain if profile else None
     if (
         domain
         and db.query(ThreatIndicator)
@@ -297,17 +323,7 @@ def confirmed_dispatch_threat(db, tx):
 
 def dispatch_context(db, request_id):
     """Refresh the payment, submission and decision in one snapshot after locking."""
-    from sqlalchemy.orm import joinedload
-    from app.models.db import PaymentRecord
-
-    return (
-        db.query(TransactionRecord, PaymentRecord)
-        .join(PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id)
-        .options(joinedload(TransactionRecord.decision))
-        .populate_existing()
-        .filter(TransactionRecord.request_id == request_id)
-        .one_or_none()
-    )
+    return db.execute(_DISPATCH, {"dispatch_id": request_id}).one_or_none()
 
 
 def dispatch_authority(db, request_id):
@@ -368,13 +384,7 @@ def check_dispatch_authority(db, tx, payment):
         or principal.credential_version != payment.authorizing_credential_version
     ):
         return "Authorizing credential was revoked or rotated before dispatch"
-    current = (
-        db.query(PolicyRecord)
-        .filter_by(agent_id=tx.agent_id, active=True)
-        .populate_existing()
-        .with_for_update(read=True)
-        .first()
-    )
+    current = db.execute(_LOCKED_POLICY, {"agent": tx.agent_id}).one_or_none()
     bound_policy = payment.authorization_policy_id or decision.policy_id
     if current is None or current.policy_id != bound_policy:
         return "Owner policy changed after approval; cancel and submit a fresh request"
