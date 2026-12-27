@@ -472,6 +472,8 @@ def test_dispatch_reads_transaction_once_and_skips_unlimited_window(db):
     assert result["order_id"] == worker.gateway.create_order.return_value["order_id"]
     assert not any(" from decisions " in sql for sql in statements)
     assert sum(" from transactions " in sql for sql in statements) == 1
+    assert not any(" from payments " in sql for sql in statements)
+    assert any(" join payments " in sql for sql in statements)
     assert not any(" from dispatch_claims " in sql for sql in statements)
     assert db.get(DispatchClaim, req.request_id).amount_paise == 2929
 
@@ -559,7 +561,8 @@ def test_compact_history_matches_audit_risk_score(db):
         )
     db.flush()
     db.add_all(payments)
-    db.commit()
+    # The fixture rolls these rows back so later finance scans start clean.
+    db.flush()
     audit = AuditLogger(db)
     full = audit.approved_history(policy.agent_id, now, True)
     compact = audit.risk_history(policy.agent_id, now)

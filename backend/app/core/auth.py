@@ -4,6 +4,7 @@ SENTINEL_CREDENTIALS is a JSON list of {key, subject, role, owner_id, agent_ids}
 Roles: admin, owner, reviewer, agent. Legacy shared key is development-only.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -120,6 +121,15 @@ def principal_from_row(row, *, now):
     )
 
 
+def _current_principal(db, row):
+    # Permanent credentials need no clock read. For expiring credentials the
+    # database clock must be sampled after any wait for the credential row.
+    now = (
+        processing_time(db) if row is not None and row.expires_at is not None else None
+    )
+    return principal_from_row(row, now=now)
+
+
 def locked_authority(db, subject):
     """Share read access until commit. Credential changes still require exclusivity."""
     row = (
@@ -129,20 +139,14 @@ def locked_authority(db, subject):
         .with_for_update(read=True)
         .first()
     )
-    # Check expiry after acquiring the lock, including any wait behind rotation.
-    return principal_from_row(row, now=processing_time(db))
+    return _current_principal(db, row)
 
 
 def principal_for_subject(subject, db=None):
     if database_authority():
-        if db is not None:
-            return principal_from_row(
-                db.get(ServiceCredential, subject), now=processing_time(db)
-            )
-        with SessionLocal() as db:
-            return principal_from_row(
-                db.get(ServiceCredential, subject), now=processing_time(db)
-            )
+        with SessionLocal() if db is None else nullcontext(db) as session:
+            row = session.get(ServiceCredential, subject)
+            return _current_principal(session, row)
     item = next((r for r in credentials() if r["subject"] == subject), None)
     return (
         Principal(
@@ -158,16 +162,11 @@ def principal_for_subject(subject, db=None):
 
 def principal_for_fingerprint(fingerprint, db=None):
     if database_authority():
-        if db is not None:
-            return principal_from_row(
-                db.query(ServiceCredential).filter_by(key_hash=fingerprint).first(),
-                now=processing_time(db),
+        with SessionLocal() if db is None else nullcontext(db) as session:
+            row = (
+                session.query(ServiceCredential).filter_by(key_hash=fingerprint).first()
             )
-        with SessionLocal() as owned:
-            return principal_from_row(
-                owned.query(ServiceCredential).filter_by(key_hash=fingerprint).first(),
-                now=processing_time(owned),
-            )
+            return _current_principal(session, row)
     for item in credentials():
         if hmac.compare_digest(digest(item["key"]), fingerprint):
             return Principal(

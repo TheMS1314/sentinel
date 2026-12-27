@@ -4,7 +4,7 @@ from dataclasses import asdict, fields, dataclass
 from datetime import datetime, timezone, timedelta
 from functools import cached_property
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import update, text
+from sqlalchemy import bindparam, func, insert, select, update, text
 from app.models.policy import AgentPolicy, TransactionRequest, Decision
 from app.models.db import (
     DecisionRecord,
@@ -47,6 +47,49 @@ from app.rag.case_retriever import CaseRetriever, PastCase
 
 from app.core import approvals, approval_events
 from app.core.approvals import ConflictError
+
+
+# PostgreSQL can journal the exact amount returned by the guarded update in
+# the same statement. No matching pending payment means no claim is inserted.
+_CLAIMED = (
+    update(PaymentRecord.__table__)
+    .where(
+        PaymentRecord.request_id == bindparam("claim_id"),
+        PaymentRecord.state == "pending",
+    )
+    .values(state="processing", error=None, updated_at=func.clock_timestamp())
+    .returning(PaymentRecord.request_id, PaymentRecord.amount_paise)
+    .cte("claimed")
+)
+_RECORD_CLAIM = insert(DispatchClaim.__table__).from_select(
+    ["request_id", "amount_paise", "claimed_at"],
+    select(_CLAIMED.c.request_id, _CLAIMED.c.amount_paise, func.clock_timestamp()),
+)
+
+
+def _claim_payment(db, payment):
+    if db.bind.dialect.name == "postgresql":
+        return db.execute(_RECORD_CLAIM, {"claim_id": payment.request_id}).rowcount
+    # SQLite lacks data-modifying CTEs. The surrounding transaction still
+    # commits the state change and journal together.
+    changed = db.execute(
+        update(PaymentRecord)
+        .where(
+            PaymentRecord.request_id == payment.request_id,
+            PaymentRecord.state == "pending",
+        )
+        .values(state="processing", error=None, updated_at=processing_time(db))
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if changed:
+        db.add(
+            DispatchClaim(
+                request_id=payment.request_id,
+                amount_paise=payment.amount_paise,
+                claimed_at=processing_time(db),
+            )
+        )
+    return changed
 
 
 def decision_from_record(record):
@@ -430,14 +473,10 @@ class SentinelOrchestrator:
         # A durable pending row is an outbox entry. Claim before external IO.
         # Unknown outcomes must be reconciled, NEVER blindly resubmitted.
         with dispatch_transaction(self.db, request_id) as guard:
-            payment = (
-                self.db.query(PaymentRecord)
-                .filter_by(request_id=request_id)
-                .populate_existing()
-                .first()
-            )
-            if not payment:
+            context = dispatch_context(self.db, request_id)
+            if context is None:
                 return {"status": "not_sent"}
+            tx, payment = context
             if payment.state != "pending":
                 return {"status": payment.state, "order_id": payment.order_id}
             if payment.dispatch_expires_at is None or utc(
@@ -450,14 +489,13 @@ class SentinelOrchestrator:
                 payment.updated_at = processing_time(self.db)
                 self.audit.update_razorpay_status(request_id, "expired", None)
                 return {"status": "expired"}
-            tx = dispatch_context(self.db, request_id)
             blocked = (
                 (
                     "Payment dispatch is paused by this deployment"
                     if deployment_dispatch_paused()
                     else None
                 )
-                or check_dispatch_authority(self.db, tx)
+                or check_dispatch_authority(self.db, tx, payment)
                 or dispatch_binding(self.db, tx)
                 or dispatch_permission(self.db, payment, guard)
                 or confirmed_dispatch_threat(self.db, tx)
@@ -467,23 +505,8 @@ class SentinelOrchestrator:
                 payment.updated_at = processing_time(self.db)
                 self.audit.update_razorpay_status(request_id, "guard_hold", None)
                 return {"status": "guard_hold", "reason": blocked}
-            claimed = self.db.execute(
-                update(PaymentRecord)
-                .where(
-                    PaymentRecord.request_id == request_id,
-                    PaymentRecord.state == "pending",
-                )
-                .values(state="processing", error=None, updated_at=write_time(self.db))
-            ).rowcount
-            if claimed != 1:
+            if _claim_payment(self.db, payment) != 1:
                 raise ConflictError("Payment dispatch claim changed concurrently")
-            self.db.add(
-                DispatchClaim(
-                    request_id=request_id,
-                    amount_paise=payment.amount_paise,
-                    claimed_at=write_time(self.db),
-                )
-            )
             amount = payment.amount_paise / 100
             merchant_id = tx.merchant_id
             notes = {"request_id": request_id}
@@ -505,26 +528,35 @@ class SentinelOrchestrator:
             not isinstance(reference, str) or not 1 <= len(reference) <= 200
         ):
             result["order_id"], status = None, "unknown"
-        payment = (
-            self.db.query(PaymentRecord)
-            .filter_by(request_id=request_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        # Signed captures and operator reconciliation can finish before this
-        # response. Never overwrite a newer terminal provider state.
-        if payment.state in ("captured", "created", "mock"):
-            outcome = {"status": payment.state, "order_id": payment.order_id}
-            self.db.commit()
-            return outcome
-        payment.state, payment.order_id = status, result.get("order_id")
-        payment.updated_at = write_time(self.db)
-        payment.error = result.get("error")
-        self.audit.update_razorpay_status(request_id, status, payment.order_id)
-        outcome = {"status": status, "order_id": payment.order_id}
+        # The conditional write locks the payment before touching its decision.
+        # A concurrent capture or reconciliation wins even if it commits while
+        # this update is waiting. Recovery may have marked a slow call unknown.
+        order_id = result.get("order_id")
+        changed = self.db.execute(
+            update(PaymentRecord)
+            .where(
+                PaymentRecord.request_id == request_id,
+                PaymentRecord.state.in_(("processing", "unknown")),
+            )
+            .values(
+                state=status,
+                order_id=order_id,
+                updated_at=write_time(self.db),
+                error=result.get("error"),
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if changed:
+            self.audit.update_razorpay_status(request_id, status, order_id)
+        else:
+            status, order_id = (
+                self.db.query(PaymentRecord.state, PaymentRecord.order_id)
+                .filter_by(request_id=request_id)
+                .with_for_update()
+                .one()
+            )
         self.db.commit()
-        return outcome
+        return {"status": status, "order_id": order_id}
 
     def resolve_hold(
         self,
