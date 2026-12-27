@@ -30,10 +30,9 @@ from app.core.settings import deployment_dispatch_paused, integer
 from app.core.merchant_identity import resolve as resolve_merchant, dispatch_binding
 from app.core.auth import (
     database_authority,
-    principal_from_row,
+    locked_authority,
     assert_current_principal,
 )
-from app.models.db import ServiceCredential
 from app.core.intelligence import (
     assess,
     dispatch_permission,
@@ -180,20 +179,13 @@ class SentinelOrchestrator:
         actor_version=1,
     ):
         with agent_transaction(self.db, request.agent_id):
+            principal = None
             if actor_id != "internal" and database_authority():
-                row = (
-                    self.db.query(ServiceCredential)
-                    .filter_by(subject=actor_id)
-                    .populate_existing()
-                    .with_for_update()
-                    .first()
-                )
-                principal = principal_from_row(row, now=processing_time(self.db))
+                principal = locked_authority(self.db, actor_id)
                 if (
                     principal is None
                     or principal.credential_version != actor_version
                     or principal.role not in ("admin", "owner", "agent")
-                    or not principal.permits_agent(request.agent_id, self.db)
                 ):
                     raise ConflictError(
                         "Submitting authority changed before authorization"
@@ -227,10 +219,15 @@ class SentinelOrchestrator:
             current = (
                 self.db.query(PolicyRecord)
                 .filter_by(agent_id=request.agent_id, active=True)
+                .populate_existing()
                 .order_by(PolicyRecord.version.desc())
                 .first()
             )
             if current:
+                if principal is not None and not principal.permits_policy(current):
+                    raise ConflictError(
+                        "Submitting authority changed before authorization"
+                    )
                 policy = AgentPolicy.from_dict(current.policy_json)
             elif actor_id != "internal":
                 raise ConflictError(
