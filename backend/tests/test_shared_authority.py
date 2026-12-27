@@ -459,3 +459,20 @@ def test_http_replay_compares_payload_once_under_agent_lock(db):
     assert len(statements) == 1
     assert client.post(url, json=dict(body, amount=1)).status_code == 409
     assert db.query(TransactionRecord).filter_by(request_id=req.request_id).count() == 1
+
+
+def test_only_expiring_credentials_need_a_clock_read(db):
+    from app.core.auth import locked_authority
+
+    with patch("app.core.auth.processing_time") as clock:
+        assert authenticate(KEY).subject == "shared-admin"
+        assert locked_authority(db, "shared-admin").subject == "shared-admin"
+        clock.assert_not_called()
+
+    expires = datetime.now(timezone.utc) + timedelta(days=1)
+    db.get(ServiceCredential, "shared-admin").expires_at = expires
+    db.commit()
+    with patch("app.core.auth.processing_time", return_value=expires):
+        assert locked_authority(db, "shared-admin") is None
+        with pytest.raises(HTTPException):
+            authenticate(KEY)

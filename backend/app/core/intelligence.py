@@ -296,24 +296,29 @@ def confirmed_dispatch_threat(db, tx):
 
 
 def dispatch_context(db, request_id):
-    # Load the durable request and decision once per claim under GUARD_LOCK.
-    # Refresh any identity-map entries left over from authorization.
+    """Refresh the payment, submission and decision in one snapshot after locking."""
     from sqlalchemy.orm import joinedload
+    from app.models.db import PaymentRecord
 
     return (
-        db.query(TransactionRecord)
+        db.query(TransactionRecord, PaymentRecord)
+        .join(PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id)
         .options(joinedload(TransactionRecord.decision))
         .populate_existing()
-        .filter_by(request_id=request_id)
-        .one()
+        .filter(TransactionRecord.request_id == request_id)
+        .one_or_none()
     )
 
 
 def dispatch_authority(db, request_id):
-    return check_dispatch_authority(db, dispatch_context(db, request_id))
+    context = dispatch_context(db, request_id)
+    if context is None:
+        return "Missing payment authorization"
+    tx, payment = context
+    return check_dispatch_authority(db, tx, payment)
 
 
-def check_dispatch_authority(db, tx):
+def check_dispatch_authority(db, tx, payment):
     """An authorization cannot outlive revoked credentials or a replaced policy."""
     import os
     from app.core.auth import (
@@ -321,12 +326,10 @@ def check_dispatch_authority(db, tx):
         database_authority,
         locked_authority,
     )
-    from app.models.db import PaymentRecord
 
     from app.core.providers import assessment
     from app.models.db import MerchantIdentity
 
-    request_id = tx.request_id
     decision = tx.decision
     if decision is None:
         return "Missing authorization decision"
@@ -360,7 +363,6 @@ def check_dispatch_authority(db, tx):
         principal = locked_authority(db, actor)
     else:
         principal = principal_for_subject(actor)
-    payment = db.get(PaymentRecord, request_id)
     if (
         principal is None
         or principal.credential_version != payment.authorizing_credential_version

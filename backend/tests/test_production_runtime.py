@@ -652,3 +652,33 @@ def test_non_ascii_credential_is_rejected_without_internal_error():
     with pytest.raises(HTTPException) as error:
         authenticate("é" * 40)
     assert error.value.status_code == 401
+
+
+@pytest.mark.parametrize("winner", ["created", "captured", "mock"])
+def test_dispatch_preserves_winning_order_and_audit_reference(db, winner):
+    req, worker = pending(db, make_policy(db))
+    order = "winner_" + uuid.uuid4().hex
+
+    def reconcile_first(*args):
+        with SessionLocal() as other:
+            payment = other.get(PaymentRecord, req.request_id)
+            assert payment.state == "processing"
+            assert (
+                other.get(DispatchClaim, req.request_id).amount_paise
+                == payment.amount_paise
+            )
+            payment.state, payment.order_id = winner, order
+            decision = (
+                other.query(DecisionRecord).filter_by(request_id=req.request_id).one()
+            )
+            decision.razorpay_status, decision.razorpay_ref = winner, order
+            other.commit()
+        return {"status": "failed", "error": "late provider response"}
+
+    worker.gateway.create_order = reconcile_first
+    outcome = SentinelOrchestrator.dispatch_payment(worker, req.request_id)
+    assert outcome == {"status": winner, "order_id": order}
+    payment = db.get(PaymentRecord, req.request_id)
+    assert (payment.state, payment.order_id, payment.error) == (winner, order, None)
+    decision = db.query(DecisionRecord).filter_by(request_id=req.request_id).one()
+    assert (decision.razorpay_status, decision.razorpay_ref) == (winner, order)
