@@ -1,7 +1,9 @@
 """Local, explainable risk enrichment; no proprietary provider data is fabricated."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, text
+from app.core.locking import agent_transaction
 from app.core.validation import merchant_key
 from app.models.db import (
     MerchantRiskProfile,
@@ -202,13 +204,34 @@ def _assess_profiles(db, policy, request):
     }
 
 
-def dispatch_permission(db, payment):
+@contextmanager
+def dispatch_transaction(db, request_id):
+    """Exclude control changes until commit, including creation of the first guard."""
+    with agent_transaction(db, GUARD_LOCK, shared=True):
+        guard = db.query(DispatchGuard).filter_by(id=1).populate_existing().first()
+        capped = guard is not None and (
+            guard.max_dispatches is not None or guard.max_amount_paise is not None
+        )
+        if db.bind.dialect.name == "postgresql":
+            # Two-key locks occupy a separate namespace from agent/control locks.
+            # Take this before reading payment state or checking expiry. A hash
+            # collision only serializes two unrelated claims.
+            if capped:
+                db.execute(text("SELECT pg_advisory_xact_lock(1, 0)"))
+            else:
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(2, hashtext(:rid))"),
+                    {"rid": request_id},
+                )
+        yield guard
+
+
+def dispatch_permission(db, payment, row):
     """Call under GUARD_LOCK and commit claim and payment transition together.
 
     A freeze prevents new claims. Calls already claimed can still finish.
     Dispatch counts include failed/unknown attempts, so failures cannot evade limits.
     """
-    row = db.query(DispatchGuard).filter_by(id=1).populate_existing().first()
     if row is None:
         return None  # Compatibility: no network-wide limits configured yet.
     if row.frozen:

@@ -16,8 +16,8 @@ Sentinel implements its own transaction-risk scoring, threat and exposure checks
 3. Enrich non-blocked decisions with vendor, threat and relation signals. Store the complete original assessment with the request.
 4. Confirmed operator evidence matching an operator-configured merchant domain blocks. Synthetic or unconfirmed matches, stale evidence and vendor cyber scores of at least 70 hold. These thresholds are uncalibrated. Clean or missing enrichment never grants payment authority.
 5. An approved transaction commits its payment reservation/outbox entry atomically.
-6. Immediately before claiming payment dispatch, recheck the emergency guard and current confirmed threat evidence under one global PostgreSQL advisory transaction lock.
-7. Persist the dispatch claim and the payment's processing state together, release the lock, then call the test payment provider.
+6. Immediately before claiming payment dispatch, recheck the emergency guard and current confirmed threat evidence under a shared PostgreSQL advisory lock. Control changes take the same lock exclusively.
+7. Persist the dispatch claim and the payment's processing state together, release the transaction locks, then call the test payment provider.
 
 A PASS enrichment result means only that this layer added no restriction. Unknown identity and absent local threat matches are explicitly unknown/partial coverage, not evidence of merchant safety. Production now requires stable owner-scoped merchant IDs; canonical names/categories/domains come from the versioned registry and are rechecked at dispatch. Legacy development requests can still assert names. Trusted merchant identity from a payment/acquirer contract is required before relying on these checks for real money.
 
@@ -33,7 +33,8 @@ The relation check considers at most 500 recent events, from the same owner's ag
 
 - Only administrators change the guard. Changes require the last seen version; stale updates return 409 instead of overwriting a newer control.
 - A global freeze prevents new dispatch claims. It cannot recall an order claimed before the freeze committed, or cancel an already created/captured provider order.
-- Rolling count and amount limits apply across agents and owners. Amounts use integer paise.
+- Without rolling limits, different requests can claim concurrently. A transaction lock keyed by request ID serializes duplicate dispatch attempts. Hash collisions can make unrelated requests wait.
+- Setting either rolling limit serializes all claims across agents and owners. Each claimant takes the global claim lock before checking expiry and reading the rolling totals. Amounts use integer paise. Removing the last cap restores per-request locking after the control transaction commits.
 - Failed and unknown dispatch attempts still consume the guard's window allowance. Retrying a stable request does not create another claim.
 - A paused payment remains `pending` with `guard_hold` on its decision/provider status and a reason on its ledger record. It stays reserved while its approval is valid (five-minute default). Expiration or a scoped pending-only cancellation releases an undispatched reservation. Unknown effects cannot be cancelled that way.
 - The outbox periodically retries pending rows. Changing the guard or removing a current confirmed threat can allow a still-valid payment to dispatch automatically, subject to current policy and credential checks. Operators should review or cancel pending payments before unfreezing. Use the privileged DB-backed freeze command if Redis/HTTP is unavailable; see PRODUCTION_READINESS.md.

@@ -78,7 +78,7 @@ http {
  client_body_temp_path /tmp/client; proxy_temp_path /tmp/proxy;
  fastcgi_temp_path /tmp/fastcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi;
  client_max_body_size 512k;
- upstream api { server sentinel-api:8000; keepalive 16; }
+ upstream api { server sentinel-api:8000; keepalive 16; keepalive_timeout 2s; }
  upstream web { server sentinel-frontend:8080; }
  server { listen 8080;
   client_body_timeout 10s; client_header_timeout 10s; send_timeout 15s;

@@ -65,6 +65,11 @@ def test_manifest_separates_secrets_pins_images_and_survives_one_pod_disruption(
         if d["kind"] == "ConfigMap"
         and d["metadata"]["name"] == "sentinel-gateway-config"
     )["data"]["nginx.conf"]
+    compose = (Path(__file__).resolve().parents[2] / "nginx.conf").read_text()
+    for config, pool in ((nginx, "api"), (compose, "sentinel_backend")):
+        upstream = config.split(f"upstream {pool} {{", 1)[1].split("}", 1)[0]
+        assert "keepalive_timeout 2s;" in upstream
+        assert "non_idempotent" not in config
     assert "location ^~ /api/health { return 404; }" in nginx
     assert (
         len(

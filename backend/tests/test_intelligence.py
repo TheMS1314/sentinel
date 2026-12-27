@@ -483,8 +483,8 @@ def test_rule_block_skips_history_but_next_approval_reads_it(db):
         return_value={"status": "mock", "order_id": "mock_" + uid()}
     )
     assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
-    history = MagicMock(wraps=worker.audit.get_recent_transactions_for_agent)
-    worker.audit.get_recent_transactions_for_agent = history
+    history = MagicMock(wraps=worker.audit.risk_history)
+    worker.audit.risk_history = history
     assert (
         worker.evaluate_transaction(policy, request(policy, amount=99999)).verdict
         == "BLOCK"
@@ -493,4 +493,107 @@ def test_rule_block_skips_history_but_next_approval_reads_it(db):
     worker.gateway.create_order.return_value["order_id"] = "mock_" + uid()
     assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
     history.assert_called_once()
-    assert history.call_args.kwargs["approved_only"]
+    assert history.call_args.args[0] == policy.agent_id
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql", reason="PostgreSQL advisory locks"
+)
+@pytest.mark.parametrize("cap", [None, "max_amount_paise", "max_dispatches"])
+def test_dispatch_lock_scope(db, cap):
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    from app.core.intelligence import dispatch_transaction, GUARD_LOCK
+    from app.core.locking import agent_transaction
+
+    if cap:
+        db.add(DispatchGuard(id=1, reason="cap", updated_by="admin", **{cap: 100}))
+        db.commit()
+
+    def expect_blocked(other, lock):
+        other.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        with pytest.raises(OperationalError) as exc:
+            with lock:
+                pytest.fail("conflicting claim or control change entered")
+        assert exc.value.orig.pgcode == "55P03"
+
+    with SessionLocal() as other, dispatch_transaction(db, "first"):
+        if cap:
+            expect_blocked(other, dispatch_transaction(other, "second"))
+        else:
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            with dispatch_transaction(other, "second"):
+                pass
+        expect_blocked(other, dispatch_transaction(other, "first"))
+        expect_blocked(other, agent_transaction(other, GUARD_LOCK))
+    with agent_transaction(db, GUARD_LOCK), SessionLocal() as other:
+        expect_blocked(other, dispatch_transaction(other, "after"))
+
+
+def test_compact_history_matches_audit_risk_score(db):
+    from app.models.db import TransactionRecord
+    from app.core.audit_logger import AuditLogger
+    from app.core.risk_score import RiskScorer
+
+    policy = make_policy(db)
+    now = datetime.now(timezone.utc)
+    states = ["created", "mock", "captured", "pending", "failed", "unknown"]
+    payments = []
+    for i in range(-1, 405):
+        stamp = now - timedelta(minutes=i)
+        req = request(
+            policy,
+            amount=10 + i / 100,
+            requested_at_hour=stamp.hour,
+            requested_at_iso=stamp.isoformat(),
+            merchant_name=f"shop{i % 5}",
+            merchant_category=f"category{i % 3}",
+        )
+        db.add(TransactionRecord(**vars(req)))
+        payments.append(
+            PaymentRecord(
+                request_id=req.request_id,
+                amount_paise=1000 + i,
+                state="mock" if i < 0 else states[i % len(states)],
+            )
+        )
+    db.flush()
+    db.add_all(payments)
+    db.commit()
+    audit = AuditLogger(db)
+    full = audit.approved_history(policy.agent_id, now, True)
+    compact = audit.risk_history(policy.agent_id, now)
+    assert len(compact) == len(full) == 200
+    assert [tuple(item.request) for item in compact] == [
+        (r.amount, r.requested_at_hour, r.merchant_name, r.merchant_category)
+        for r in (item.request for item in full)
+    ]
+    probe = request(policy)
+    scorer = RiskScorer()
+    assert scorer.evaluate(compact, probe) == scorer.evaluate(full, probe)
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql", reason="Independent database sessions"
+)
+def test_duplicate_dispatch_creates_one_order(db):
+    from threading import Barrier
+
+    req, _ = pending(db, make_policy(db))
+    start = Barrier(2)
+    gateway = MagicMock(return_value={"status": "mock", "order_id": "mock_" + uid()})
+
+    def dispatch():
+        with SessionLocal() as local:
+            worker = SentinelOrchestrator(local)
+            worker.gateway.create_order = gateway
+            start.wait(timeout=5)
+            return worker.dispatch_payment(req.request_id)["status"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(dispatch) for _ in range(2)]
+        states = [attempt.result() for attempt in attempts]
+    assert "mock" in states
+    assert set(states) <= {"mock", "processing"}
+    gateway.assert_called_once()
+    assert db.get(DispatchClaim, req.request_id).amount_paise == 2929

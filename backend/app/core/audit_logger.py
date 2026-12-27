@@ -12,6 +12,7 @@ complete and consistent.
 """
 
 from __future__ import annotations
+from typing import NamedTuple
 from sqlalchemy.orm import Session
 from sqlalchemy import bindparam, select, update, func, or_, and_, case
 from datetime import timedelta
@@ -105,6 +106,38 @@ def write_time(db):
         if db.bind.dialect.name == "postgresql"
         else processing_time(db)
     )
+
+
+class _RiskRequest(NamedTuple):
+    amount: float
+    requested_at_hour: int
+    merchant_name: str
+    merchant_category: str
+
+
+class _ApprovedObservation(NamedTuple):
+    request: _RiskRequest
+    is_approved_behavior = True
+
+
+_APPROVED_STATES = ("created", "mock", "captured")
+_RISK_HISTORY = (
+    select(
+        TransactionRecord.amount,
+        TransactionRecord.requested_at_hour,
+        TransactionRecord.merchant_name,
+        TransactionRecord.merchant_category,
+        TransactionRecord.requested_at_iso,
+    )
+    .join(PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id)
+    .where(
+        TransactionRecord.agent_id == bindparam("risk_agent"),
+        TransactionRecord.requested_at_iso <= bindparam("risk_before"),
+        PaymentRecord.state.in_(_APPROVED_STATES),
+    )
+    .order_by(TransactionRecord.requested_at_iso.desc())
+    .limit(200)
+)
 
 
 class AuditLogger:
@@ -206,7 +239,7 @@ class AuditLogger:
             .filter(TransactionRecord.agent_id == agent_id)
         )
         if approved_only:
-            rows = rows.filter(PaymentRecord.state.in_(["created", "mock", "captured"]))
+            rows = rows.filter(PaymentRecord.state.in_(_APPROVED_STATES))
         if before:
             rows = rows.filter(TransactionRecord.requested_at_iso <= before)
         rows = (
@@ -303,6 +336,22 @@ class AuditLogger:
                 .one()
             )
         return int(committed), int(count), True
+
+    def risk_history(self, agent_id, timestamp):
+        """Only created, captured or mock orders contribute behavioral observations.
+
+        Payment state is authoritative here. Keep the full audit projection for
+        callers needing decision details, intent or replay.
+        """
+        rows = self.db.execute(
+            _RISK_HISTORY,
+            {"risk_agent": agent_id, "risk_before": timestamp.isoformat()},
+        )
+        return [
+            _ApprovedObservation(_RiskRequest(float(amount), hour, merchant, category))
+            for amount, hour, merchant, category, stamp in rows
+            if utc_timestamp(stamp) <= timestamp
+        ]
 
     def evaluation_context(self, request, policy):
         committed, count, has_history = self.evaluation_totals(request, policy)

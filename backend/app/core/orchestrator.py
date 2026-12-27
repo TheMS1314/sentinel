@@ -37,7 +37,7 @@ from app.models.db import ServiceCredential
 from app.core.intelligence import (
     assess,
     dispatch_permission,
-    GUARD_LOCK,
+    dispatch_transaction,
     processing_time,
     confirmed_dispatch_threat,
     check_dispatch_authority,
@@ -331,19 +331,17 @@ class SentinelOrchestrator:
                 # Only approvals need up to 200 behavioral observations.
                 if decision.verdict == "APPROVE":
                     timestamp = utc_timestamp(request.requested_at_iso)
-                    history = self.audit.approved_history(
-                        request.agent_id, timestamp, has_history
+                    history = (
+                        self.audit.risk_history(request.agent_id, timestamp)
+                        if has_history
+                        else []
                     )
                 self.audit.log_transaction(
                     request, scenario_tag, actor_id, actor_version
                 )
                 if decision.verdict == "APPROVE":
                     score = self.risk_scorer.evaluate(
-                        [
-                            h
-                            for h in history
-                            if utc_timestamp(h.request.requested_at_iso) <= timestamp
-                        ],
+                        history,
                         request,
                     )
                     decision.risk_score = score.total
@@ -434,7 +432,7 @@ class SentinelOrchestrator:
     def dispatch_payment(self, request_id):
         # A durable pending row is an outbox entry. Claim before external IO.
         # Unknown outcomes must be reconciled, NEVER blindly resubmitted.
-        with agent_transaction(self.db, GUARD_LOCK):
+        with dispatch_transaction(self.db, request_id) as guard:
             payment = (
                 self.db.query(PaymentRecord)
                 .filter_by(request_id=request_id)
@@ -464,7 +462,7 @@ class SentinelOrchestrator:
                 )
                 or check_dispatch_authority(self.db, tx)
                 or dispatch_binding(self.db, tx)
-                or dispatch_permission(self.db, payment)
+                or dispatch_permission(self.db, payment, guard)
                 or confirmed_dispatch_threat(self.db, tx)
             )
             if blocked:
