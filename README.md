@@ -132,6 +132,8 @@ PYTHONPATH=backend .venv/bin/python -m app.loadtest.run --requests 100 --workers
 
 Evaluation, fuzzing, and the pipeline benchmark run in separate processes against disposable databases and mock payment gateways. The evaluator records model settings, actual model outcomes, and a dataset fingerprint. Set `SENTINEL_EVAL_REQUIRE_LIVE=1` with model credentials to require at least one successful live model response and reject fallbacks. The [curated feedback experiment](docs/FEEDBACK_EVALUATION.md) defaults to mock reasoning and requires an explicit live opt-in. To compare retrieval, repeat the same evaluation with `SENTINEL_DISABLE_RETRIEVAL=1` and archive both outputs. The project does not claim retrieval benefit without such evidence.
 
+The [decision quality guide](docs/FEEDBACK_EVALUATION.md#measuring-decision-quality) shows how to measure unsafe approvals, unnecessary holds and blocks, requested amounts and confidence intervals. Optional limits fail the offline evaluation when the evidence is insufficient.
+
 Current refreshed offline reports: golden **89/89**, synthetic prevalence **500/500**, hard **14/16** with conservative mock reasoning, fuzz **187 cases / zero selected invariant violations**. The two hard-set misses are conservative holds where constructed labels expected approval. These are not real-world fraud-detection rates or live-model quality measurements.
 
 Behavioral weights and the distribution-monitor threshold remain uncalibrated heuristics. Monitor alerts never change authorization. [Feedback curation and time-split experiments](docs/FEEDBACK_EVALUATION.md) require independent labels and recorded ledger history; they never automatically retrain or expand authority.

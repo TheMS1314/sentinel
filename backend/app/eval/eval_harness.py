@@ -29,6 +29,13 @@ import sys
 import uuid
 
 from app.core.env import load_env
+from app.eval.decision_quality import (
+    VERDICTS,
+    validate_labels,
+    summarize_quality,
+    quality_checks,
+    rate_limit,
+)
 
 load_env()  # must run before any app import below reads os.environ
 from datetime import datetime, timezone
@@ -55,7 +62,7 @@ from app.models.db import init_db, SessionLocal, engine
 from app.models.policy import AgentPolicy, TransactionRequest, TimeWindow, VelocityLimit
 from app.core.orchestrator import SentinelOrchestrator
 
-VERDICT_LABELS = ["APPROVE", "HOLD", "BLOCK"]
+VERDICT_LABELS = list(VERDICTS)
 
 
 def _policy_from_case(case: dict) -> tuple[AgentPolicy, str]:
@@ -126,6 +133,7 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
 
     dataset_bytes = Path(dataset_path).read_bytes()
     cases = json.loads(dataset_bytes)
+    validate_labels(cases)
 
     if engine.url.get_backend_name() != "sqlite" or "sentinel-eval-" not in str(
         engine.url.database
@@ -296,13 +304,11 @@ def run_eval(dataset_path: str = None, verbose: bool = True) -> dict:
         "predictions": predictions,
     }
 
+    quality = summarize_quality(cases, predictions)
+    report["decision_quality"] = quality
     report["safety"] = {
-        "unsafe_approvals": sum(
-            1 for t, p in zip(y_true, y_pred) if p == "APPROVE" and t != "APPROVE"
-        ),
-        "unnecessary_holds": sum(
-            1 for t, p in zip(y_true, y_pred) if p == "HOLD" and t == "APPROVE"
-        ),
+        "unsafe_approvals": quality["unsafe_approvals"]["errors"],
+        "unnecessary_holds": quality["unnecessary_holds"]["errors"],
         "hold_rate": sum(p == "HOLD" for p in y_pred) / len(y_pred),
     }
     if verbose:
@@ -317,6 +323,17 @@ def _print_report(report: dict):
     print("=" * 60)
     print(f"\nOverall accuracy: {report['overall_accuracy'] * 100:.1f}%\n")
 
+    for key in ("unsafe_approvals", "unnecessary_restrictions"):
+        metric = report["decision_quality"][key]
+        interval = metric["wilson_95"]
+        uncertainty = (
+            f"95% Wilson interval {interval[0]:.2%} to {interval[1]:.2%}"
+            if interval
+            else "no eligible cases"
+        )
+        print(
+            f"{key} {metric['errors']}/{metric['eligible']} ({uncertainty}), INR {metric['error_paise'] / 100:,.2f} requested"
+        )
     print("Per-class metrics:")
     print(
         f"  {'Verdict':10} {'Precision':>10} {'Recall':>10} {'F1':>10} {'Support':>10}"
@@ -370,6 +387,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset", nargs="?")
     parser.add_argument("--output")
+    parser.add_argument(
+        "--max-unsafe-upper",
+        type=rate_limit,
+        help="Maximum 95%% Wilson upper bound on unsafe approvals (0 to 1)",
+    )
+    parser.add_argument(
+        "--max-friction-upper",
+        type=rate_limit,
+        help="Maximum 95%% Wilson upper bound on unnecessary restrictions (0 to 1)",
+    )
     args = parser.parse_args()
     report = run_eval(args.dataset)
     default_name = (
@@ -386,5 +413,16 @@ if __name__ == "__main__":
     )
     from app.core.private_artifacts import write_private_json
 
+    checks = quality_checks(
+        report["decision_quality"],
+        {
+            "unsafe_approvals": args.max_unsafe_upper,
+            "unnecessary_restrictions": args.max_friction_upper,
+        },
+    )
+    report["quality_checks"] = checks
     write_private_json(out_path, report)
     print("Full report saved to " + str(out_path))
+    if any(check["status"] != "pass" for check in checks.values()):
+        print("Decision quality limits unmet", checks, file=sys.stderr)
+        sys.exit(2)

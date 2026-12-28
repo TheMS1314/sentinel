@@ -270,6 +270,17 @@ def test_experiment_runs_both_time_splits_and_retrieval_ablation_in_isolated_pro
     assert result.returncode == 0, result.stderr
     report = json.loads((tmp_path / "results/experiment.json").read_text())
     assert set(report["ablation"]) == {"retrieval", "no_retrieval"}
+    for splits in report["ablation"].values():
+        for split in ("calibration", "test"):
+            quality = splits[split]["decision_quality"]
+            assert (
+                quality["unsafe_approvals"]["errors"]
+                == splits[split]["unsafe_approvals"]
+            )
+            assert (
+                quality["unnecessary_holds"]["errors"]
+                == splits[split]["unnecessary_holds"]
+            )
     assert all(r["llm_mode"] == "mock" for r in report["runtime"].values())
     assert report["source_revision"]["commit"] and report["auto_applied"] is False
     assert (
