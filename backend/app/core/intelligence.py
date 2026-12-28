@@ -58,6 +58,12 @@ _PROFILE = select(MerchantRiskProfile).where(
     MerchantRiskProfile.owner_id == bindparam("owner"),
     MerchantRiskProfile.merchant_key == bindparam("merchant"),
 )
+# Preserve a trusted assessment time even when no owner-scoped profile exists.
+_TIMED_PROFILE = (
+    select(func.clock_timestamp(), MerchantRiskProfile)
+    .select_from(select(1).subquery())
+    .outerjoin(MerchantRiskProfile, _PROFILE.whereclause)
+)
 _OPERATOR_DOMAIN = _PROFILE.with_only_columns(MerchantRiskProfile.domain).where(
     MerchantRiskProfile.source == "operator"
 )
@@ -69,15 +75,14 @@ def _assess_profiles(db, policy, request):
     Directory bindings are operator assertions, not authenticated merchant identity.
     Entity correlation is bounded to 501 recent owner-scoped events and descriptive.
     """
-    now = processing_time(db)
     signals = []
-    profile = db.scalar(
-        _PROFILE,
-        {
-            "owner": policy.owner_human_id,
-            "merchant": merchant_key(request.merchant_name),
-        },
-    )
+    target = merchant_key(request.merchant_name)
+    params = {"owner": policy.owner_human_id, "merchant": target}
+    if db.bind.dialect.name == "postgresql":
+        now, profile = db.execute(_TIMED_PROFILE, params).one()
+    else:
+        now = processing_time(db)
+        profile = db.scalar(_PROFILE, params)
     vendor = {
         "status": "unknown",
         "score": None,
@@ -160,7 +165,7 @@ def _assess_profiles(db, policy, request):
     )
     rows = (
         (
-            db.query(TransactionRecord)
+            db.query(TransactionRecord.agent_id, TransactionRecord.merchant_name)
             .filter(
                 TransactionRecord.agent_id.in_(owner_agents),
                 TransactionRecord.created_at >= now - timedelta(minutes=5),
@@ -175,12 +180,8 @@ def _assess_profiles(db, policy, request):
         else []
     )
     truncated = len(rows) > 500
-    matching = [
-        r
-        for r in rows[:500]
-        if merchant_key(r.merchant_name) == merchant_key(request.merchant_name)
-    ]
-    agents = {r.agent_id for r in matching} | {request.agent_id}
+    matching = [agent for agent, name in rows[:500] if merchant_key(name) == target]
+    agents = set(matching) | {request.agent_id}
     correlated = profile is not None and len(matching) >= 4 and len(agents) >= 3
     if correlated:
         if verdict != "BLOCK":
