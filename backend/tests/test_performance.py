@@ -29,6 +29,9 @@ def test_tail_and_incomplete_runs():
     assert result["start_lag"]["p95_ms"] == 170
     assert result["dropped"] == result["failed"] == 1
     assert result["decisions_per_second"] == 0.5
+    # Both successful and failed attempts occupy workers. Dropped arrivals do not.
+    assert result["mean_busy_workers"] == 0.006
+    assert summarize([], 3, 1, 1)["mean_busy_workers"] == 0
     assert not result["meets_target"]
     assert not summarize([("BLOCK", 250, 20)], 1, 1, 1)["meets_target"]
     assert summarize([("HOLD", 249, 10)], 1, 1, 1)["meets_target"]

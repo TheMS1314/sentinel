@@ -97,9 +97,27 @@ _ACTIVE_POLICY = (
     .where(PolicyRecord.agent_id == bindparam("agent"), PolicyRecord.active)
     .execution_options(populate_existing=True)
 )
-_REPLAY = select(TransactionRecord).where(
-    TransactionRecord.request_id == bindparam("replay_id")
+# Both keys are unique. Anchor the independent lookups to one row so an
+# internal request can still detect a replay without a stored policy.
+_AUTHORIZATION_CONTEXT = (
+    select(PolicyRecord, TransactionRecord)
+    .select_from(select(1).subquery())
+    .outerjoin(
+        PolicyRecord,
+        (PolicyRecord.agent_id == bindparam("agent")) & PolicyRecord.active,
+    )
+    .outerjoin(
+        TransactionRecord, TransactionRecord.request_id == bindparam("replay_id")
+    )
+    .execution_options(populate_existing=True)
 )
+
+
+def _authorization_context(db, request):
+    return db.execute(
+        _AUTHORIZATION_CONTEXT,
+        {"agent": request.agent_id, "replay_id": request.request_id},
+    ).one()
 
 
 def active_policy(db, agent_id):
@@ -274,7 +292,7 @@ class SentinelOrchestrator:
                     raise ConflictError(
                         "Job command expired before authorization; inspect durable request state"
                     )
-            current = active_policy(self.db, request.agent_id)
+            current, existing = _authorization_context(self.db, request)
             if current:
                 if principal is not None and not principal.permits_policy(current):
                     raise ConflictError(
@@ -285,7 +303,6 @@ class SentinelOrchestrator:
                 raise ConflictError(
                     "No active policy; authorization requires a current owner policy"
                 )
-            existing = self.db.scalar(_REPLAY, {"replay_id": request.request_id})
             if existing:
                 if (existing.scenario_tag or "") != (scenario_tag or ""):
                     raise ConflictError(

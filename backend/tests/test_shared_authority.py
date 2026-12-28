@@ -439,8 +439,7 @@ def test_http_replay_compares_payload_once_under_agent_lock(db):
 
     def record(conn, cursor, statement, *args):
         sql = " ".join(statement.lower().split())
-        if " from transactions " in sql and "where transactions.request_id =" in sql:
-            statements.append(sql)
+        statements.append(sql)
 
     event.listen(engine, "before_cursor_execute", record)
     try:
@@ -456,7 +455,16 @@ def test_http_replay_compares_payload_once_under_agent_lock(db):
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert replay.status_code == 200 and replay.json() == original.json()
-    assert len(statements) == 1
+    reads = [
+        i
+        for i, sql in enumerate(statements)
+        if "transactions.request_id =" in sql and sql.startswith("select ")
+    ]
+    assert len(reads) == 1
+    lookup = statements[reads[0]]
+    assert "join policies " in lookup and "join transactions " in lookup
+    if engine.dialect.name == "postgresql":
+        assert any("pg_advisory_xact_lock(" in sql for sql in statements[: reads[0]])
     assert client.post(url, json=dict(body, amount=1)).status_code == 409
     assert db.query(TransactionRecord).filter_by(request_id=req.request_id).count() == 1
 

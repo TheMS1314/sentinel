@@ -35,6 +35,9 @@ def summarize(samples, offered, seconds, elapsed):
         elapsed_s=round(elapsed, 3),
         decisions_per_second=round(len(valid) / max(seconds, elapsed), 2),
         scheduled_latency=percentiles(durations),
+        mean_busy_workers=round(
+            sum(row[2] for row in samples) / (max(seconds, elapsed) * 1000), 3
+        ),
         service_latency=percentiles([row[2] for row in valid]),
         start_lag=percentiles([row[1] - row[2] for row in samples]),
         complete=not skipped and not errors,

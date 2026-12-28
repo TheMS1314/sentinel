@@ -608,3 +608,31 @@ def test_duplicate_dispatch_creates_one_order(db):
     assert set(states) <= {"mock", "processing"}
     gateway.assert_called_once()
     assert db.get(DispatchClaim, req.request_id).amount_paise == 2929
+
+
+def test_authorization_context_refreshes_policy_and_keeps_global_replay(db):
+    from app.core.orchestrator import _authorization_context
+
+    policy = make_policy(db)
+    purchase = request(policy)
+    row, prior = _authorization_context(db, purchase)
+    assert row.policy_id == policy.policy_id and prior is None
+    worker = SentinelOrchestrator(db)
+    worker.evaluate_transaction(policy, purchase, execute_payment=False)
+    other = make_policy(db)
+    collision = request(other, request_id=purchase.request_id)
+    current, existing = _authorization_context(db, collision)
+    assert current.policy_id == other.policy_id
+    assert existing.agent_id == policy.agent_id
+
+    # Simulate a policy update with a stale ORM object still in the identity map.
+    db.query(PolicyRecord).filter_by(agent_id=other.agent_id).update(
+        {"version": 2}, synchronize_session=False
+    )
+    assert current.version == 1
+    assert _authorization_context(db, collision)[0].version == 2
+    db.query(PolicyRecord).filter_by(agent_id=other.agent_id).update(
+        {"active": False}, synchronize_session=False
+    )
+    assert tuple(_authorization_context(db, collision)) == (None, existing)
+    assert tuple(_authorization_context(db, request(other))) == (None, None)
