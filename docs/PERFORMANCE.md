@@ -94,6 +94,8 @@ The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness 
 
 ## Diagnosing missed arrivals
 
+`mean_busy_workers` measures how many driver workers were executing submissions on average. It sums service time across all started attempts, including failures, and divides by the longer of the scheduled interval and elapsed time through drain. It excludes queueing, scheduling delays and dropped arrivals. For HTTP, this includes network time and response processing. It does not measure backend thread utilization. Brief periods with every slot occupied can still cause saturation drops even when the average is low.
+
 The driver counts arrivals at least one interval late as `dropped_late`. For arrivals still within the interval, a full worker pool increments `dropped_saturated`. The sum equals `dropped`. The first drop records its zero-based index and scheduler lag in milliseconds. Neither category counts as a decision. Completed tasks are periodically reduced to measurement tuples so the driver does not retain thousands of completed futures and their locks.
 
 For an early pilot check set `SENTINEL_STOP_ON_DROP=1` with the pilot profile. The first missed arrival fails the test after outstanding tasks drain. This incomplete run produces no accounting or capacity verdict for the interrupted stage. Leave the variable unset for full distributions and post-run ledger checks. Both modes retain the same arrival deadlines and pass criteria.
