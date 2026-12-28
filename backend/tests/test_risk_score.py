@@ -132,3 +132,26 @@ class TestFormatReason:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("position", [0, 199, None])
+def test_familiarity_stops_at_first_approved_normalized_match(position, monkeypatch):
+    from app.core import risk_score
+    from unittest.mock import Mock
+
+    history = make_approved_history(
+        [300.0] * 200, merchants=["Other"] * 200, categories=["electronics"] * 200
+    )
+    # The matching category can occur independently of the merchant.
+    history[90].request.merchant_category = "grocery"
+    if position is not None:
+        history[position].request.merchant_name = "  ＦRESHmart  "
+    blocked = make_approved_history([300.0])[0]
+    blocked.verdict = "BLOCK"
+    key = Mock(wraps=risk_score.merchant_key)
+    monkeypatch.setattr(risk_score, "merchant_key", key)
+    score = RiskScorer().evaluate([blocked, *history], make_request())
+    points = {c.name: c.points for c in score.components}
+    assert points["merchant_familiarity"] == (20 if position is None else 0)
+    assert points["category_familiarity"] == 0
+    assert key.call_count == 1 + (200 if position is None else position + 1)

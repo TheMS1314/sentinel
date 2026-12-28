@@ -134,14 +134,13 @@ class RiskScorer:
             )
         )
 
-        known_merchants = {
-            merchant_key(item.request.merchant_name) for item in approved_items
-        }
-        merchant_points = (
-            0.0
-            if merchant_key(request.merchant_name) in known_merchants
-            else MERCHANT_WEIGHT
-        )
+        # Merchant and category can match different approved purchases.
+        target = merchant_key(request.merchant_name)
+        merchant_points = MERCHANT_WEIGHT
+        for item in approved_items:
+            if merchant_key(item.request.merchant_name) == target:
+                merchant_points = 0.0
+                break
         components.append(
             RiskComponent(
                 name="merchant_familiarity",
@@ -155,10 +154,11 @@ class RiskScorer:
             )
         )
 
-        known_categories = {item.request.merchant_category for item in approved_items}
-        category_points = (
-            0.0 if request.merchant_category in known_categories else CATEGORY_WEIGHT
-        )
+        category_points = CATEGORY_WEIGHT
+        for item in approved_items:
+            if item.request.merchant_category == request.merchant_category:
+                category_points = 0.0
+                break
         components.append(
             RiskComponent(
                 name="category_familiarity",
