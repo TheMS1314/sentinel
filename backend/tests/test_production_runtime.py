@@ -717,3 +717,55 @@ def test_missing_audit_rolls_back_gateway_result(db):
     assert payment.state == "processing" and payment.order_id is None
     assert db.get(DispatchClaim, req.request_id) is not None
     assert db.query(DecisionRecord).filter_by(request_id=req.request_id).one()
+
+
+def test_approval_persists_evidence_and_reservation_before_dispatch(db, monkeypatch):
+    from sqlalchemy import event
+    from app.models.db import IntelligenceAssessment, LedgerTransfer
+
+    monkeypatch.setenv("SENTINEL_APPROVAL_TTL_SECONDS", "137")
+    policy = make_policy(db)
+    statements = []
+
+    def trace(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.lower().split()))
+
+    event.listen(engine, "before_cursor_execute", trace)
+    try:
+        req, _ = pending(db, policy, amount=29.29)
+    finally:
+        event.remove(engine, "before_cursor_execute", trace)
+    if engine.dialect.name == "postgresql":
+        assert (
+            sum(
+                all(
+                    "insert into " + table in sql
+                    for table in ("decisions", "intelligence_assessments", "payments")
+                )
+                for sql in statements
+            )
+            == 1
+        )
+
+    with SessionLocal() as verified:
+        decision = (
+            verified.query(DecisionRecord).filter_by(request_id=req.request_id).one()
+        )
+        assessment = verified.get(IntelligenceAssessment, req.request_id)
+        payment = verified.get(PaymentRecord, req.request_id)
+        journal = (
+            verified.query(LedgerTransfer).filter_by(request_id=req.request_id).one()
+        )
+        assert (
+            decision.verdict == "APPROVE"
+            and decision.policy_snapshot == policy.to_dict()
+        )
+        assert assessment.report["recommendation"] == "PASS"
+        assert payment.authorization_policy_id == policy.policy_id
+        assert payment.budget_day == req.requested_at_iso[:10]
+        assert payment.dispatch_expires_at - payment.updated_at == timedelta(
+            seconds=137
+        )
+        assert payment.state == journal.kind == "pending"
+        assert journal.amount_paise == payment.amount_paise == 2929
+        assert verified.get(DispatchClaim, req.request_id) is None

@@ -395,13 +395,9 @@ class SentinelOrchestrator:
                         decision.reasons.append(RiskScorer.format_reason(score))
                         decision.checked_rules.append("behavioral_baseline")
                         decision.decided_by = "behavioral_baseline"
+                report = None
                 if decision.verdict != "BLOCK":
                     report = assess(self.db, policy, request)
-                    self.db.add(
-                        IntelligenceAssessment(
-                            request_id=request.request_id, report=report
-                        )
-                    )
                     if report["recommendation"] in ("HOLD", "BLOCK"):
                         decision.verdict = report["recommendation"]
                         decision.reasons.extend(report["signals"])
@@ -440,38 +436,27 @@ class SentinelOrchestrator:
                 workflow = approvals.start(
                     self.db, plan, policy, request, decision, actor_id
                 )
-                logged = self.audit.log_decision(decision, policy)
-                if workflow:
-                    logged.approval_workflow = workflow
-                    if execute_payment:
-                        approval_events.enqueue(
-                            self.db, request.request_id, workflow, "approval.requested"
-                        )
                 if decision.verdict == "APPROVE" and execute_payment:
-                    reserved_at = processing_time(self.db)
-                    self.db.add(
-                        PaymentRecord(
-                            request_id=request.request_id,
-                            amount_paise=paise(request.amount),
-                            state="pending",
-                            updated_at=reserved_at,
-                            authorization_policy_id=policy.policy_id,
-                            authorizing_credential_version=actor_version,
-                            authorized_merchant_version=request.merchant_version,
-                            dispatch_expires_at=reserved_at
-                            + timedelta(
-                                seconds=integer(
-                                    "SENTINEL_APPROVAL_TTL_SECONDS",
-                                    300,
-                                    minimum=30,
-                                    maximum=3600,
-                                )
-                            ),
-                            budget_day=utc_timestamp(request.requested_at_iso)
-                            .date()
-                            .isoformat(),
-                        )
+                    self.audit.reserve_approval(
+                        request, decision, policy, report, actor_version
                     )
+                else:
+                    if report is not None:
+                        self.db.add(
+                            IntelligenceAssessment(
+                                request_id=request.request_id, report=report
+                            )
+                        )
+                    logged = self.audit.log_decision(decision, policy)
+                    if workflow:
+                        logged.approval_workflow = workflow
+                        if execute_payment:
+                            approval_events.enqueue(
+                                self.db,
+                                request.request_id,
+                                workflow,
+                                "approval.requested",
+                            )
         return decision
 
     def dispatch_payment(self, request_id):

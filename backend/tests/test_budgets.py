@@ -243,7 +243,10 @@ def test_burst_cannot_overdraw_or_cross_organizations(estate):
     assert totals(db, "missing", month_now(db), data["teams"])["organization"] == 0
 
 
-def test_simulation_and_rollback_do_not_reserve(estate, monkeypatch):
+def test_simulation_and_rollback_do_not_reserve(estate):
+    from sqlalchemy import event
+    from app.models.db import IntelligenceAssessment, LedgerTransfer, TransactionRecord
+
     db, org, teams, policies = estate
     data = plan(estate, organization=50000)
     p = policies[0]
@@ -252,12 +255,33 @@ def test_simulation_and_rollback_do_not_reserve(estate, monkeypatch):
         w.evaluate_transaction(p, request(p, amount=500), execute_payment=False).verdict
         == "APPROVE"
     )
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            w.audit, "log_decision", Mock(side_effect=RuntimeError("test rollback"))
-        )
+    attempt = request(p, amount=500)
+    records = (
+        TransactionRecord,
+        DecisionRecord,
+        IntelligenceAssessment,
+        PaymentRecord,
+        LedgerTransfer,
+    )
+
+    def fail_before_commit(session):
+        session.flush()
+        for model in records:
+            assert (
+                session.query(model).filter_by(request_id=attempt.request_id).count()
+                == 1
+            )
+        raise RuntimeError("test rollback")
+
+    event.listen(db, "before_commit", fail_before_commit)
+    try:
         with pytest.raises(RuntimeError, match="test rollback"):
-            w.evaluate_transaction(p, request(p, amount=500))
+            w.evaluate_transaction(p, attempt)
+    finally:
+        event.remove(db, "before_commit", fail_before_commit)
+    for model in records:
+        assert not db.query(model).filter_by(request_id=attempt.request_id).count()
+    w.dispatch_payment.assert_not_called()
     assert totals(db, org, month_now(db), data["teams"])["organization"] == 0
     assert w.evaluate_transaction(p, request(p, amount=500)).verdict == "APPROVE"
 
