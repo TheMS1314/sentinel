@@ -24,7 +24,8 @@ import json
 import logging
 import os
 import re
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.requests import Request
 
 logger = logging.getLogger("sentinel.access")
@@ -35,8 +36,16 @@ logger.setLevel(logging.INFO)
 logger.propagate = False
 
 
-class StructuredLoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
+class StructuredLoggingMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
         supplied = request.headers.get("X-Request-ID", "")
         request_id = (
             supplied
@@ -46,20 +55,22 @@ class StructuredLoggingMiddleware(BaseHTTPMiddleware):
         request.state.request_id = request_id
         start = time.perf_counter()
 
-        response = await call_next(request)
+        async def send_logged(message: Message) -> None:
+            # Measure through response start, without buffering or relaying the body.
+            if message["type"] == "http.response.start":
+                duration_ms = round((time.perf_counter() - start) * 1000, 2)
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                log_entry = {
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path[:256],
+                    "status_code": message["status"],
+                    "duration_ms": duration_ms,
+                    "instance_id": os.environ.get("SENTINEL_INSTANCE_ID", "unknown"),
+                    "client_ip": request.client.host if request.client else None,
+                }
+                logger.info(json.dumps(log_entry))
+            await send(message)
 
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
-        response.headers["X-Request-ID"] = request_id
-
-        log_entry = {
-            "request_id": request_id,
-            "method": request.method,
-            "path": request.url.path[:256],
-            "status_code": response.status_code,
-            "duration_ms": duration_ms,
-            "instance_id": os.environ.get("SENTINEL_INSTANCE_ID", "unknown"),
-            "client_ip": request.client.host if request.client else None,
-        }
-        logger.info(json.dumps(log_entry))
-
-        return response
+        await self.app(scope, receive, send_logged)
