@@ -82,7 +82,11 @@ def main():
             runtime={mode: rows["test"]["runtime"] for mode, rows in reports.items()},
             ablation={
                 mode: {
-                    split: dict(accuracy=r["overall_accuracy"], **r["safety"])
+                    split: dict(
+                        accuracy=r["overall_accuracy"],
+                        decision_quality=r["decision_quality"],
+                        **r["safety"],
+                    )
                     for split, r in rows.items()
                 }
                 for mode, rows in reports.items()

@@ -43,3 +43,31 @@ The proposal reports the count of eligible scored approvals and restrictions for
 Each detailed report records how many evaluated cases used a valid live or mock model response, fell back after a model error, or needed no model. The configured model name describes the runtime settings. The case counts show which pathways the evaluation actually exercised.
 
 Private JSON reports are now encoded before touching an existing output, written to an owner-only temporary file, flushed, and atomically replaced. Permissions are restrictive before any private bytes are written. Failed serialization/replacement retains the prior report, temporary files are removed, and a symlink at the final output path is replaced without overwriting its target. This applies to curation, experiments, evaluation reports and integration-probe artifacts.
+
+## Measuring decision quality
+
+Use independent labels for a held-out period and choose error limits before opening the results. The evaluator checks for unique case IDs and known verdicts before calling a model. Each detailed report and each split in the retrieval comparison includes `decision_quality`. These measures cover all target decisions, including cases without a behavioral score. The separate threshold proposal uses only scored cases.
+
+| Measure | Error | Eligible labels |
+|---|---|---|
+| `unsafe_approvals` | APPROVE | HOLD or BLOCK |
+| `bypassed_holds` | APPROVE | HOLD |
+| `approved_blocks` | APPROVE | BLOCK |
+| `unnecessary_restrictions` | HOLD or BLOCK | APPROVE |
+| `unnecessary_holds` | HOLD | APPROVE |
+| `unnecessary_blocks` | BLOCK | APPROVE |
+
+Each measure includes `errors`, `eligible`, the observed `rate` and a two-sided 95% Wilson score interval in `wilson_95`. Missing classes produce null rates and intervals. The sums `error_paise` and `eligible_paise` describe requested amounts in integer paise. They cannot establish actual loss or savings. The rows overlap. A HOLD instead of a BLOCK still appears in the confusion matrix, even though neither verdict authorizes payment.
+
+For a reproducible offline exercise, run this from the repository root with the development environment activated. Both limits are illustrative. The hard dataset intentionally fails these limits.
+
+```sh
+PYTHONPATH=backend OPENROUTER_API_KEY='' ANTHROPIC_API_KEY='' SENTINEL_EVAL_REQUIRE_LIVE=0 \
+  python -m app.eval.eval_harness backend/data/hard_dataset.json \
+  --max-unsafe-upper 0.05 --max-friction-upper 0.10 \
+  --output artifacts/hard-quality.json
+```
+
+Each optional flag compares the **upper endpoint** of its interval to a proportion between zero and one, inclusive. The first covers unsafe approvals and the second covers unnecessary restrictions. The CLI saves the private report, including `quality_checks`, before exiting with code 2 if a requested check has status `above_limit` or `no_data`. Without limits it reports the measurements without enforcing them. No flag alters a payment or deploys a policy.
+
+Zero unsafe approvals among ten eligible cases gives an upper endpoint of about 27.75%. With zero errors it takes at least 73 eligible cases to reach a 5% upper endpoint. This calculation assumes independent observations from a stable population. Correlated agents, repeated merchants and selective labeling can invalidate that assumption. Synthetic examples exercise the software only. To assess deployment quality, sample across approvals, holds and blocks, include independently verified outcomes, and keep calibration separate from the final evaluation. A dataset drawn only from reviewed holds cannot establish population error rates.
