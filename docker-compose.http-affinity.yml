@@ -1,0 +1,10 @@
+# Optional Linux HTTP pilot overlay. Leave the database, ingress and driver unpinned.
+services:
+  backend1:
+    environment:
+      SENTINEL_PILOT_CPU: "${SENTINEL_PILOT_CPU_1:-0}"
+    command: [taskset, -c, "${SENTINEL_PILOT_CPU_1:-0}", python, -m, app.server]
+  backend2:
+    environment:
+      SENTINEL_PILOT_CPU: "${SENTINEL_PILOT_CPU_2:-2}"
+    command: [taskset, -c, "${SENTINEL_PILOT_CPU_2:-2}", python, -m, app.server]

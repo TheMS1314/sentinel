@@ -181,3 +181,34 @@ def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
     ]
     assert all("private-" not in s for s in checkpoints)
     assert not workload.meets_target(dict(report, replays=0))
+
+
+@pytest.mark.parametrize(
+    "first,second,pinned",
+    [
+        ((None, [0, 1, 2]), (None, [0, 1, 2]), False),
+        ((None, [0]), (None, [0]), False),
+        (("0", [0]), ("2", [2]), True),
+        (("2", [3]), ("3", [3]), None),
+        (("2", [2]), ("2", [2]), None),
+        (("0", [0]), (None, [1]), None),
+        (("0,1", [0, 1]), ("2", [2]), None),
+    ],
+)
+def test_http_pilot_replica_affinity(first, second, pinned):
+    import json
+    from app.loadtest.http_authorization import replica_affinity
+
+    def compose(command, flag, replica, executable, option, probe):
+        assert (command, flag, executable, option) == ("exec", "-T", "python", "-c")
+        assert "sched_getaffinity(1)" in probe
+        return json.dumps({"backend1": first, "backend2": second}[replica]).encode()
+
+    if pinned is None:
+        with pytest.raises(AssertionError):
+            replica_affinity(compose)
+    else:
+        assert replica_affinity(compose) == {
+            "pinned": pinned,
+            "allowed_cpus": {"backend1": first[1], "backend2": second[1]},
+        }

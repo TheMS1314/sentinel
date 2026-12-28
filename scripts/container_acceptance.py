@@ -153,7 +153,10 @@ if pilot:
     destination = ROOT / "artifacts" / "http-pilot.json"
     destination.parent.mkdir(exist_ok=True)
 
+    affinity = http_authorization.replica_affinity(compose)
+
     def checkpoint(data):
+        data = dict(data, replica_affinity=affinity)
         tmp = destination.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n")
         tmp.replace(destination)
