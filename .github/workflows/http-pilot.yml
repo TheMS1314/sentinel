@@ -1,6 +1,11 @@
 name: HTTP authorization pilot
 on:
   workflow_dispatch:
+    inputs:
+      pin_replicas:
+        description: Pin backend replicas to logical CPUs 0 and 2
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -16,6 +21,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Enable separate CPU affinity for each backend
+        if: inputs.pin_replicas
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
           openssl req -x509 -newkey rsa:2048 -nodes -keyout artifacts/alert-certs/server.key -out artifacts/alert-certs/server.crt -days 1 -subj '/CN=alerts' -addext 'subjectAltName=DNS:alerts'

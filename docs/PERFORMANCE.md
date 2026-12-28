@@ -88,6 +88,19 @@ The driver writes `artifacts/http-pilot.json` at the start, after each stage and
 
 Both stages require zero drops, zero failures and scheduled p95 below 250 ms. The same Redis, outbox and replay drills add eight unique approvals outside the timed stages. Full success requires 42,008 reconciled requests and 33,608 mock orders. An internal PostgreSQL pilot result cannot establish HTTP capacity. This test uses local mock payments and excludes live network and settlement costs.
 
+#### Optional replica CPU affinity
+
+Select `pin_replicas` in the manual workflow to start backend1 on logical CPU 0 and backend2 on CPU 2. The default leaves both replicas under normal scheduling. For a local Linux run, insert these lines after setting `COMPOSE_FILE` in the fresh-stack procedure above, before starting Compose.
+
+```bash
+export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.http-affinity.yml"
+export SENTINEL_PILOT_CPU_1=0 SENTINEL_PILOT_CPU_2=2
+```
+
+Choose distinct logical CPU IDs allowed inside the containers. The overlay uses `taskset` before Python starts so server threads inherit the mask. Unavailable CPUs can prevent startup. Before traffic, the pilot reads each server process's allowed CPUs from inside its container and rejects mismatched, duplicate or partial assignments. Each checkpoint includes this initial snapshot under `replica_affinity`.
+
+Affinity does not reserve cores. PostgreSQL, Redis, Nginx, the load driver and other host processes can still compete for them. Compare multiple runs on the same host with fresh volumes, identical arrival schedules and the same quota. The eight client slots and capacity thresholds apply in both modes.
+
 ### Other dependency drills
 
 The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.

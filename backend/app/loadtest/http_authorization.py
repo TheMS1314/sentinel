@@ -31,6 +31,28 @@ WHERE starts_with(t.request_id, :'prefix');
 """
 
 
+def replica_affinity(compose):
+    """Record the server process mask, not that of the docker exec probe."""
+    probe = (
+        "import json, os; print(json.dumps([os.getenv('SENTINEL_PILOT_CPU'), "
+        "sorted(os.sched_getaffinity(1))]))"
+    )
+    masks = {}
+    pinned = []
+    for replica in ("backend1", "backend2"):
+        requested, actual = json.loads(
+            compose("exec", "-T", replica, "python", "-c", probe)
+        )
+        if requested is not None:
+            if not requested.isdecimal() or actual != [int(requested)]:
+                raise AssertionError(f"Unexpected CPU affinity for {replica}")
+            pinned.append(int(requested))
+        masks[replica] = actual
+    if pinned and len(set(pinned)) != 2:
+        raise AssertionError("Pin both replicas to distinct CPUs")
+    return {"pinned": bool(pinned), "allowed_cpus": masks}
+
+
 def snapshot(compose, prefix):
     data = compose(
         "exec",
