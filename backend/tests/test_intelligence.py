@@ -636,3 +636,50 @@ def test_authorization_context_refreshes_policy_and_keeps_global_replay(db):
     )
     assert tuple(_authorization_context(db, collision)) == (None, existing)
     assert tuple(_authorization_context(db, request(other))) == (None, None)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_profile_assessment_uses_trusted_time_and_minimal_history(db, mapped):
+    from sqlalchemy import event
+    from app.models.db import TransactionRecord
+
+    policy = make_policy(db)
+    probe = request(policy, requested_at_iso="2000-01-01T00:00:00+00:00")
+    if mapped:
+        profile(db, policy)
+        # The oldest row detects truncation but must not count as a match.
+        rows = [
+            vars(request(policy, merchant_name="Other" if i else "FreshMart"))
+            for i in range(501)
+        ]
+        rows[-1]["merchant_name"] = "  ＦRESHmart "
+        db.execute(TransactionRecord.__table__.insert(), rows)
+        db.commit()
+
+    statements = []
+
+    def capture(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.lower().split()))
+
+    event.listen(db.bind, "before_cursor_execute", capture)
+    try:
+        report = assess(db, policy, probe)
+    finally:
+        event.remove(db.bind, "before_cursor_execute", capture)
+
+    stamp = datetime.fromisoformat(report["assessed_at"])
+    assert stamp.tzinfo is not None and stamp.year > 2000
+    assert report["relations"]["truncated"] is mapped
+    assert report["relations"]["prior_matching_attempts"] == int(mapped)
+    history = [sql for sql in statements if " from transactions " in sql]
+    assert len(history) == int(mapped)
+    if mapped:
+        projection = history[0].split(" from transactions ")[0]
+        assert "transactions.agent_id" in projection
+        assert "transactions.merchant_name" in projection
+        assert "transactions.raw_agent_goal" not in projection
+        assert "transactions.stated_intent" not in projection
+    if db.bind.dialect.name == "postgresql":
+        clocks = [sql for sql in statements if "clock_timestamp()" in sql]
+        assert len(clocks) == 1
+        assert "merchant_risk_profiles" in clocks[0]
