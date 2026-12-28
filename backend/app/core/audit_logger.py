@@ -12,16 +12,30 @@ complete and consistent.
 """
 
 from __future__ import annotations
+from dataclasses import fields
 from typing import NamedTuple
 from sqlalchemy.orm import Session
-from sqlalchemy import bindparam, select, update, func, or_, and_, case
+from sqlalchemy import (
+    insert,
+    JSON,
+    Interval,
+    bindparam,
+    select,
+    update,
+    func,
+    or_,
+    and_,
+    case,
+)
 from datetime import timedelta
-from app.core.validation import utc_timestamp
+from app.core.validation import paise, utc_timestamp
+from app.core.settings import integer
 from app.core.intelligence import processing_time
 
 from app.models.db import (
     TransactionRecord,
     DecisionRecord,
+    IntelligenceAssessment,
     PaymentRecord,
     payment_exposure,
     attempt_minutes,
@@ -97,6 +111,68 @@ def _projected_context(interior):
 # No request values or query results are shared across transactions.
 _RAW_ATTEMPTS = _attempt_count(False)
 _CONTEXT = {interior: _projected_context(interior) for interior in (False, True)}
+
+
+# Use the same decision fields for ORM writes and PostgreSQL reservations.
+_DECISION_FIELDS = tuple(field.name for field in fields(Decision))
+
+
+def _decision_values(decision, policy):
+    return {name: getattr(decision, name) for name in _DECISION_FIELDS} | {
+        "policy_snapshot": policy.to_dict() if policy else None
+    }
+
+
+# Each insert consumes the preceding insert's returned request ID. This
+# preserves the ordinary payment triggers for ledger and budget projections.
+_APPROVAL = (
+    insert(DecisionRecord.__table__)
+    .values(
+        {key: bindparam(key) for key in (*_DECISION_FIELDS, "policy_snapshot")}
+        | {"created_at": func.clock_timestamp()}
+    )
+    .returning(
+        DecisionRecord.request_id, DecisionRecord.policy_id, DecisionRecord.created_at
+    )
+    .cte("approval")
+)
+_ASSESSMENT = (
+    insert(IntelligenceAssessment.__table__)
+    .from_select(
+        ["request_id", "report", "created_at"],
+        select(
+            _APPROVAL.c.request_id,
+            bindparam("assessment", type_=JSON),
+            _APPROVAL.c.created_at,
+        ),
+    )
+    .returning(IntelligenceAssessment.request_id)
+    .cte("assessment")
+)
+_RESERVATION = insert(PaymentRecord.__table__).from_select(
+    [
+        "request_id",
+        "state",
+        "amount_paise",
+        "budget_day",
+        "authorization_policy_id",
+        "authorizing_credential_version",
+        "authorized_merchant_version",
+        "updated_at",
+        "dispatch_expires_at",
+    ],
+    select(
+        _APPROVAL.c.request_id,
+        bindparam("payment_state"),
+        bindparam("reserved_paise"),
+        bindparam("day"),
+        _APPROVAL.c.policy_id,
+        bindparam("actor_version"),
+        bindparam("merchant_version"),
+        _APPROVAL.c.created_at,
+        _APPROVAL.c.created_at + bindparam("ttl", type_=Interval),
+    ).join(_ASSESSMENT, _ASSESSMENT.c.request_id == _APPROVAL.c.request_id),
+)
 
 
 # The decision update is driven solely by rows that won the payment transition.
@@ -206,27 +282,62 @@ class AuditLogger:
 
     def log_decision(self, decision: Decision, policy=None) -> DecisionRecord:
         record = DecisionRecord(
-            request_id=decision.request_id,
-            verdict=decision.verdict,
-            reasons=decision.reasons,
-            checked_rules=decision.checked_rules,
-            decided_by=decision.decided_by,
-            similar_past_cases=decision.similar_past_cases,
-            confidence=decision.confidence,
-            model_version=decision.model_version,
-            policy_id=decision.policy_id,
-            policy_version=decision.policy_version,
-            policy_snapshot=policy.to_dict() if policy else None,
-            risk_score=decision.risk_score,
-            prompt_version=decision.prompt_version,
-            prompt_hash=decision.prompt_hash,
-            llm_mode=decision.llm_mode,
-            token_usage=decision.token_usage,
-            created_at=write_time(self.db),
+            **_decision_values(decision, policy), created_at=write_time(self.db)
         )
         self.db.add(record)
         self.db.flush()
         return record
+
+    def reserve_approval(self, request, decision, policy, report, actor_version):
+        """Record a final approval and its pending payment under the agent lock."""
+        if (
+            decision.verdict != "APPROVE"
+            or decision.request_id != request.request_id
+            or report is None
+        ):
+            raise ValueError("Reservation requires a matching assessed approval")
+        ttl = timedelta(
+            seconds=integer(
+                "SENTINEL_APPROVAL_TTL_SECONDS", 300, minimum=30, maximum=3600
+            )
+        )
+        amount = paise(request.amount)
+        day = utc_timestamp(request.requested_at_iso).date().isoformat()
+        if self.db.bind.dialect.name == "postgresql":
+            result = self.db.execute(
+                _RESERVATION,
+                dict(
+                    _decision_values(decision, policy),
+                    assessment=report,
+                    payment_state="pending",
+                    reserved_paise=amount,
+                    day=day,
+                    actor_version=actor_version,
+                    merchant_version=request.merchant_version,
+                    ttl=ttl,
+                ),
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("Incomplete approval reservation")
+            return
+        self.db.add(
+            IntelligenceAssessment(request_id=request.request_id, report=report)
+        )
+        self.log_decision(decision, policy)
+        reserved_at = processing_time(self.db)
+        self.db.add(
+            PaymentRecord(
+                request_id=request.request_id,
+                amount_paise=amount,
+                state="pending",
+                updated_at=reserved_at,
+                authorization_policy_id=policy.policy_id,
+                authorizing_credential_version=actor_version,
+                authorized_merchant_version=request.merchant_version,
+                dispatch_expires_at=reserved_at + ttl,
+                budget_day=day,
+            )
+        )
 
     def record_dispatch_result(self, request_id, status, order_id, error):
         """Return whether the gateway response won the conditional write."""
