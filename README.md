@@ -8,6 +8,8 @@ Sentinel evaluates proposed agent purchases against an owner-configured policy, 
 
 [Dual-model review](docs/DUAL_REVIEW.md) compares independent OpenAI and Anthropic assessments of recorded risk signals under per-review and monthly spending limits. It is opt-in and has no payment authority.
 
+[Blind decision review](docs/BLIND_REVIEW.md) samples original approvals, holds and blocks for two independent reviewers. Try six fictional purchases offline, adjudicate disagreements and verify a report with error rates, uncertainty and missing evidence.
+
 ## Decision flow
 
 ```mermaid
