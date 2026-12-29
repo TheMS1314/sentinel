@@ -227,12 +227,32 @@ class TestDatabaseFailsClosed:
         request = make_request(agent_id, stated_intent="buy weekly groceries")
 
         orchestrator = SentinelOrchestrator(db)
-        orchestrator.db.add = MagicMock(
-            side_effect=ConnectionError("simulated DB outage")
-        )
+        from sqlalchemy import event
+        from app.models.db import TransactionRecord, PaymentRecord
 
-        with pytest.raises(ConnectionError):
-            orchestrator.evaluate_transaction(policy, request)
+        # Interrupt the actual insert after the database accepts it. Both
+        # SQLAlchemy Core and the ORM must roll it back before dispatch.
+        def interrupt(conn, cursor, statement, parameters, context, many):
+            if (
+                context.isinsert
+                and context.compiled.statement.table.name == "transactions"
+            ):
+                raise ConnectionError("simulated audit outage")
+
+        orchestrator.gateway.create_order = MagicMock()
+        event.listen(db.bind, "after_cursor_execute", interrupt)
+        try:
+            with pytest.raises(ConnectionError, match="simulated audit outage"):
+                orchestrator.evaluate_transaction(policy, request)
+        finally:
+            event.remove(db.bind, "after_cursor_execute", interrupt)
+        orchestrator.gateway.create_order.assert_not_called()
+        assert not db.in_transaction()
+        assert (
+            db.query(TransactionRecord).filter_by(request_id=request.request_id).first()
+            is None
+        )
+        assert db.get(PaymentRecord, request.request_id) is None
 
 
 if __name__ == "__main__":
