@@ -116,7 +116,15 @@ def meets_target(report):
 
 
 def run(
-    http, compose, wait_ready, policy, purchase, *, profile="short", checkpoint=None
+    http,
+    compose,
+    wait_ready,
+    policy,
+    purchase,
+    *,
+    profile="short",
+    checkpoint=None,
+    timed_http=None,
 ):
     stages = PROFILES[profile]
     if profile == "pilot":
@@ -182,8 +190,8 @@ def run(
             None if blocked else state,
         )
 
-    def submit(body):
-        status, result = http(EVALUATE, body, key=keys[body["agent_id"]])
+    def submit(body, send=http):
+        status, result = send(EVALUATE, body, key=keys[body["agent_id"]])
         if status in (429, 503):
             return "throttled" if status == 429 else "unavailable"
         if status != 200 or result.get("request_id") != body["request_id"]:
@@ -206,9 +214,11 @@ def run(
         # counts every scheduled index, including late and saturated drops.
         started = bytearray(len(bodies))
 
+        send = timed_http(label) if timed_http else http
+
         def offer(index):
             started[index] = 1
-            return submit(bodies[index])
+            return submit(bodies[index], send)
 
         metrics = measure(offer, rate=rate, seconds=seconds, workers=8)
         report["stages"][label] = metrics

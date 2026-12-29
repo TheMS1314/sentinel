@@ -5,6 +5,7 @@ recreates/stops containers. It requires an explicit acceptance environment flag.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import base64
 import json
 import os
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.schema_version import SCHEMA_REVISION
 from app.loadtest.paced import measure, percentiles
 from app.loadtest import http_authorization
+from app.loadtest.http_timings import summarize_responses
 
 if os.environ.get("SENTINEL_ACCEPTANCE") != "1" or not os.environ.get(
     "COMPOSE_PROJECT_NAME", ""
@@ -52,7 +54,9 @@ def compose(*args, input=None):
     ).stdout
 
 
-def http(path, body=None, method=None, *, key=KEY):
+def http(path, body=None, method=None, *, key=KEY, timing=None):
+    if timing is not None:
+        start = time.perf_counter()
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         BASE + path,
@@ -67,9 +71,15 @@ def http(path, body=None, method=None, *, key=KEY):
     try:
         with urllib.request.urlopen(req, timeout=40) as response:
             raw = response.read()
-            return response.status, json.loads(raw) if raw.startswith(
-                b"{"
-            ) or raw.startswith(b"[") else raw
+            result = json.loads(raw) if raw.startswith((b"{", b"[")) else raw
+            if timing is not None:
+                elapsed = (time.perf_counter() - start) * 1000
+                verdict = result.get("verdict") if isinstance(result, dict) else None
+                stage, samples = timing
+                samples.append(
+                    (stage, response.headers.get("X-Request-ID"), elapsed, verdict)
+                )
+            return response.status, result
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
 
@@ -162,6 +172,7 @@ if pilot:
         tmp.replace(destination)
 
     checkpoint({"profile": "pilot", "status": "incomplete", "stages": {}})
+    responses = []
     result = http_authorization.run(
         http,
         compose,
@@ -170,7 +181,16 @@ if pilot:
         purchase,
         profile="pilot",
         checkpoint=checkpoint,
+        timed_http=lambda label: partial(http, timing=(label, responses)),
     )
+    # Keep log collection outside load, reconciliation and failure drills.
+    try:
+        lines = compose("logs", "--no-color", "--no-log-prefix", "backend1", "backend2")
+    except subprocess.CalledProcessError:
+        result["response_timings"] = {"status": "logs_unavailable"}
+    else:
+        result["response_timings"] = summarize_responses(responses, lines.splitlines())
+    checkpoint(result)
     check("http_pilot", http_authorization.meets_target(result))
     sys.exit(0)
 
