@@ -87,6 +87,15 @@ def findings(db):
              FROM transactions GROUP BY 1,2)
             SELECT count(*) FROM expected e FULL JOIN attempt_minutes x USING(agent_id,minute)
             WHERE coalesce(e.attempts,0) <> coalesce(x.attempts,0)""",
+        "risk_history_mismatch": """WITH expected AS (
+            SELECT t.id AS transaction_id, t.agent_id, t.requested_at_iso, t.amount,
+                   t.requested_at_hour, t.merchant_name, t.merchant_category
+            FROM transactions t JOIN payments p USING(request_id)
+            WHERE p.state IN ('created','mock','captured'))
+            SELECT count(*) FROM expected e FULL JOIN risk_observations x USING(transaction_id)
+            WHERE (e.agent_id,e.requested_at_iso,e.amount,e.requested_at_hour,e.merchant_name,e.merchant_category)
+              IS DISTINCT FROM
+                  (x.agent_id,x.requested_at_iso,x.amount,x.requested_at_hour,x.merchant_name,x.merchant_category)""",
         "exposure_mismatch": """WITH expected AS (
             SELECT t.agent_id, coalesce(p.budget_day,left(t.requested_at_iso,10)) AS budget_day,
                    p.state, sum(p.amount_paise) AS amount_paise

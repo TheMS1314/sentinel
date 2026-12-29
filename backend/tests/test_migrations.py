@@ -42,7 +42,7 @@ def migration_database(request, tmp_path):
             admin.dispose()
 
 
-def upgrade(url):
+def migrate(url, direction="upgrade", revision="head"):
     result = subprocess.run(
         [
             sys.executable,
@@ -50,14 +50,71 @@ def upgrade(url):
             "alembic",
             "-c",
             str(ROOT / "alembic.ini"),
-            "upgrade",
-            "head",
+            direction,
+            revision,
         ],
         env=dict(os.environ, SENTINEL_DATABASE_URL=url),
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def upgrade(url):
+    migrate(url)
+
+
+def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
+    from app.models.db import SessionLocal, TransactionRecord, PaymentRecord
+
+    url, engine = migration_database
+    migrate(url, revision="0016_payment_exposure")
+    with SessionLocal(bind=engine) as db:
+        for state in (
+            "created",
+            "mock",
+            "captured",
+            "unknown",
+            "pending",
+            "processing",
+            "cancelled",
+            "failed",
+            "expired",
+        ):
+            db.add(
+                TransactionRecord(
+                    request_id=state,
+                    agent_id="prior",
+                    merchant_name="shop-" + state,
+                    merchant_category="grocery",
+                    amount=12.34,
+                    requested_at_iso="2026-01-01T00:00:00+00:00",
+                    requested_at_hour=0,
+                    stated_intent="test",
+                )
+            )
+            db.flush()
+            db.add(PaymentRecord(request_id=state, amount_paise=1234, state=state))
+        db.commit()
+        count = db.scalar(sa.text("SELECT count(*) FROM ledger_transfers"))
+    for attempt in range(2):
+        upgrade(url)
+        with engine.begin() as conn:
+            assert (
+                conn.scalar(sa.text("SELECT count(*) FROM ledger_transfers")) == count
+            )
+            assert conn.scalar(sa.text("SELECT count(*) FROM payments")) == 9
+            if engine.dialect.name == "postgresql":
+                assert conn.execute(
+                    sa.text(
+                        "SELECT merchant_name FROM risk_observations ORDER BY merchant_name"
+                    )
+                ).scalars().all() == ["shop-captured", "shop-created", "shop-mock"]
+            else:
+                assert "risk_observations" not in sa.inspect(conn).get_table_names()
+        if attempt == 0:
+            migrate(url, "downgrade", "0016_payment_exposure")
+            assert "risk_observations" not in sa.inspect(engine).get_table_names()
 
 
 def test_adopts_legacy_history_without_executing_payments(migration_database):
@@ -218,6 +275,8 @@ def test_upgrade_preserves_existing_provider_evidence_and_keeps_refresh_opt_in(
 
 
 def test_tenant_directory_and_restricted_reads(migration_database):
+    from datetime import datetime, timezone
+    from app.core.audit_logger import AuditLogger
     from app.models.db import (
         SessionLocal,
         Organization,
@@ -273,7 +332,7 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     decided_by="test",
                 )
             )
-            db.add(PaymentRecord(request_id=key, amount_paise=100))
+            db.add(PaymentRecord(request_id=key, amount_paise=100, state="mock"))
         db.commit()
         assert db.query(Team).count() == 2
     if engine.dialect.name != "postgresql":
@@ -291,6 +350,13 @@ def test_tenant_directory_and_restricted_reads(migration_database):
         )
         conn.commit()
         try:
+            with SessionLocal(bind=conn) as service:
+                service.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                assert (
+                    service.scalar(sa.text("SELECT count(*) FROM risk_observations"))
+                    == 2
+                )
+                service.commit()
             for key in ("a", "b", "a"):
                 with SessionLocal(
                     bind=conn,
@@ -310,6 +376,20 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     assert (
                         scoped.scalar(sa.text("SELECT count(*) FROM attempt_minutes"))
                         == 0
+                    )
+                    assert (
+                        scoped.scalar(sa.text("SELECT count(*) FROM risk_observations"))
+                        == 0
+                    )
+                    # A real restricted session must still see its own purchases
+                    # through the source join while the service table is hidden.
+                    observations = AuditLogger(scoped).risk_history(
+                        key, datetime(2026, 1, 2, tzinfo=timezone.utc)
+                    )
+                    assert len(observations) == 1
+                    assert not AuditLogger(scoped).risk_history(
+                        "b" if key == "a" else "a",
+                        datetime(2026, 1, 2, tzinfo=timezone.utc),
                     )
                     for model, field in [
                         (Organization, "organization_id"),

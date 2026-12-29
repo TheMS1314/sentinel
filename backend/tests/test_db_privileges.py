@@ -32,6 +32,10 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
         for statement in (
             "CREATE TABLE public.forbidden_runtime_table(id INT)",
             "DELETE FROM public.transactions WHERE false",
+            "INSERT INTO risk_observations DEFAULT VALUES",
+            "UPDATE risk_observations SET amount=1 WHERE false",
+            "DELETE FROM risk_observations WHERE false",
+            "TRUNCATE risk_observations",
             "INSERT INTO attempt_minutes DEFAULT VALUES",
             "UPDATE attempt_minutes SET attempts=0 WHERE false",
             "DELETE FROM attempt_minutes WHERE false",
@@ -53,6 +57,15 @@ def test_runtime_role_cannot_rewrite_or_erase_audit_or_create_schema_objects():
             with runtime.connect() as c:
                 with pytest.raises(sa.exc.DBAPIError):
                     c.exec_driver_sql(statement)
+        with engine.begin() as c:
+            c.exec_driver_sql(f'GRANT UPDATE(amount) ON risk_observations TO "{role}"')
+        with Session(runtime) as db:
+            with pytest.raises(RuntimeError, match="behavioral history"):
+                validate(db)
+        with engine.begin() as c:
+            c.exec_driver_sql(
+                f'REVOKE UPDATE(amount) ON risk_observations FROM "{role}"'
+            )
         with runtime.begin() as c:
             c.exec_driver_sql(
                 "UPDATE public.decisions SET razorpay_status='not_sent' WHERE false"

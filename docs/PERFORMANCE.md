@@ -141,3 +141,23 @@ SENTINEL_LOAD_CLOCK_CPU=3 SENTINEL_LOAD_BACKUP_CPU=4 SENTINEL_LOAD_WARM_POOL=1 t
 ```
 
 The **Authorization capacity pilot** workflow runs on manual dispatch or when an in-repository pull request includes `[run-pilot]` in its description at opening or synchronization. It requires a four-CPU Linux runner with PostgreSQL 16. It creates a fresh socket-only database, applies migrations, runs with startup freezing and pool warmup enabled, and assigns CPUs 0–1 to PostgreSQL and authorization, CPU 3 to the primary timer and CPU 2 to its backup. Read the stage lines in the job summary and the accounting assertions in the test log. A manual dispatch near the beginning of a UTC hour avoids crossing the hour boundary.
+
+## Behavioral history lookup
+
+The risk scorer reads the most recent 200 qualifying purchases for the current agent at or before the request timestamp. It runs while authorization holds the agent lock. Looking up the payment for every historical candidate can consume hundreds of index and heap accesses, even when only 200 observations are returned.
+
+PostgreSQL revision `0017_risk_observations` maintains a row for each transaction whose payment state is `created`, `mock` or `captured`. The row holds the transaction ID, agent ID, UTC timestamp, hour, amount, merchant name and category. It contains no intent, model payload, reviewer data or payment reference. Treat the table as sensitive financial data. Storage grows with qualifying transactions. Indexing by agent, timestamp and transaction ID supports a backward scan that can stop after 200 rows. Older observations remain available for historical cutoffs and for transitions that remove a more recent purchase.
+
+- A PostgreSQL trigger updates membership inside the same transaction as the payment write. A rollback also rolls back the observation. Moving between qualifying states preserves one row. Runtime transaction records are immutable.
+- The service uses the projection for behavioral scoring only. Owner and agent sessions, plain SQLAlchemy sessions and SQLite read the original transaction/payment join. Full audit and replay reads retain the source records. Neither spending limits nor dispatch authority depend on the observation table.
+- Tied request timestamps use the larger transaction ID first on both paths. Earlier versions left that tie unspecified, so the selected 200 can change for a tie at the cutoff. The timestamp filter remains inclusive.
+- To exercise source parity, run `python -m pytest backend/tests/test_risk_observations.py backend/tests/test_migrations.py backend/tests/test_db_privileges.py` with a dedicated PostgreSQL test database. The suite checks historical cutoffs, ties, mixed payment states, other agents, rollbacks, restricted access, rebuilds and recovery drift. Synthetic checks do not establish production capacity.
+
+### Deploying revision 0017
+
+1. Drain API and background writers, take a verified backup and measure the available storage. The PostgreSQL migration holds a payment write lock while it backfills from the complete ledger and installs the trigger. Rehearse the migration with a representative restored database. Allow for the new table, two indexes, WAL and backup growth.
+2. Upgrade Alembic through `0017_risk_observations` using the schema owner. Reapply restricted runtime grants and deploy matching API and worker builds. SQLite advances the revision without adding the PostgreSQL table.
+3. Run the [paused recovery check](RECOVERY.md). Resolve any `risk_history_mismatch` finding. Confirm startup validates the enabled trigger, row security and read-only runtime grants. Resume traffic only after reconciliation and rollout approval.
+4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes only this projection, its index and maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
+
+For a controlled comparison, use fresh databases, the same eight driver workers, pinned replica placement and identical payment mocks. Compare scheduled p95, late and saturated drops, failed responses and recovery separately. PostgreSQL operators can inspect execution plans with `EXPLAIN (ANALYZE, BUFFERS)` on a disposable clone. Measure the new trigger's payment write cost alongside read savings. A faster lookup alone cannot establish a zero-drop HTTP result.
