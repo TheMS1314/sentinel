@@ -40,3 +40,11 @@
 .test-pg/
 artifacts/
 .venv*/
+
+# Offline review evidence, including browser downloads
+study.private.json
+round.private.json
+review-[abc].json
+review-[abc].html
+sentinel-answers-*.json
+sentinel-draft-*.json

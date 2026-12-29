@@ -2,6 +2,8 @@
 
 A reviewer override is a business decision, not automatically an independent training label. `/feedback/cases` exports scoped candidates with original policy/request, trusted event time, reviewer, immutable identity/assessment snapshots and `requires_history_review=true`. The harness rejects uncurated exports. No export, calibration proposal or evaluation changes production policy, credentials, score weights or model behavior.
 
+For an independent assessment across approvals, holds and blocks, use [blind decision review](BLIND_REVIEW.md). The limited evidence in those packets cannot satisfy this replay workflow’s history review requirement.
+
 ## Curation
 
 An independent curator supplies a JSON array with one record per selected candidate:

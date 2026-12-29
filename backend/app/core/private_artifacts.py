@@ -1,4 +1,4 @@
-"""Atomic owner-only JSON output for reports containing private request data."""
+"""Atomic owner-only output for reports containing private request data."""
 
 import json
 import os
@@ -8,9 +8,14 @@ import tempfile
 
 def write_private_json(path, value):
     """Never expose a partially written report or follow a final-path symlink."""
-    destination = Path(path)
     # Encode before opening anything; invalid data must preserve the old report.
     raw = (json.dumps(value, indent=2, allow_nan=False) + "\n").encode()
+    write_private_bytes(path, raw)
+
+
+def write_private_bytes(path, raw: bytes):
+    """Persist pre-encoded private content using the same atomic replacement."""
+    destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".sentinel-report-", dir=destination.parent)
     try:
