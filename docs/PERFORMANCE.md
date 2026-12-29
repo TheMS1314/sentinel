@@ -153,6 +153,12 @@ PostgreSQL revision `0017_risk_observations` maintains a row for each transactio
 - Tied request timestamps use the larger transaction ID first on both paths. Earlier versions left that tie unspecified, so the selected 200 can change for a tie at the cutoff. The timestamp filter remains inclusive.
 - To exercise source parity, run `python -m pytest backend/tests/test_risk_observations.py backend/tests/test_migrations.py backend/tests/test_db_privileges.py` with a dedicated PostgreSQL test database. The suite checks historical cutoffs, ties, mixed payment states, other agents, rollbacks, restricted access, rebuilds and recovery drift. Synthetic checks do not establish production capacity.
 
+### Checking the restricted query plan
+
+Use the non-owner runtime role on a disposable dataset with accumulated history and up-to-date statistics. The row-security predicate reads the session scope once for each statement execution. An identical predicate expressed as a per-row comparison can cause PostgreSQL to underestimate the visible population, scan the agent’s history and sort all matches. A schema-owner test can hide this effect because the owner may bypass row security. The migration test exercises a reused prepared statement under multiple scopes and checks that the indexed scan stops at 200 rows.
+
+If a test deployment ran an earlier draft of revision 0017 from this pull request, recreate the disposable database from the merged migrations. Upgrading an existing preview schema already stamped 0018 does not reinstall the revised policy.
+
 ### Monitoring open holds
 
 The operations monitor and review dashboard count decisions where the original verdict is HOLD and no override exists. PostgreSQL revision `0018_review_backlog` adds a partial index on request ID for just those rows. PostgreSQL automatically adds new holds and removes them on resolution. All row security and alert thresholds still apply. A large unresolved queue can still make the count expensive.

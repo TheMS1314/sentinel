@@ -82,7 +82,11 @@ def install(target, conn, **kwargs):
         FOR EACH ROW EXECUTE FUNCTION maintain_risk_observations()
     """)
     conn.exec_driver_sql("ALTER TABLE risk_observations ENABLE ROW LEVEL SECURITY")
+    # The service predicate is constant for one statement. An uncorrelated
+    # subquery evaluates it once per execution, even for a reused plan. As a
+    # per-row comparison PostgreSQL underestimates visible rows and may sort
+    # the entire agent history before applying the 200-row limit.
     conn.exec_driver_sql("""
         CREATE POLICY service_access ON risk_observations FOR SELECT USING
-        ((NULLIF(current_setting('sentinel.scope',true),'')::jsonb->>'role')='service')
+        ((SELECT (NULLIF(current_setting('sentinel.scope',true),'')::jsonb->>'role')='service'))
     """)

@@ -467,3 +467,74 @@ def test_tenant_directory_and_restricted_reads(migration_database):
             conn.exec_driver_sql(f"DROP OWNED BY {role}")
             conn.exec_driver_sql(f"DROP ROLE {role}")
             conn.commit()
+
+
+def test_restricted_history_plan_stops_at_limit_and_rechecks_scope(migration_database):
+    """A reader with RLS must not sort the full history or reuse a prior role."""
+    url, engine = migration_database
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL query plan")
+    upgrade(url)
+    role = "history_" + uuid.uuid4().hex
+    # Use rollback to discard the temporary role, grants and fixture together.
+    with engine.connect() as conn:
+        schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+        assert schema.startswith("migration_")
+        conn.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN NOBYPASSRLS")
+        conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON risk_observations TO {role}")
+        # Seed the read model directly here to isolate planner selectivity.
+        # The transition tests exercise membership via actual payment writes.
+        conn.execute(
+            sa.text("""
+            INSERT INTO risk_observations(transaction_id,agent_id,requested_at_iso,
+                amount,requested_at_hour,merchant_name,merchant_category)
+            SELECT i,'agent_'||mod(i,4),
+                   to_char(timestamp '2026-11-11 12:00' + i * interval '50 milliseconds',
+                           'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
+                   1,12,'Market Sample Merchant','grocery'
+            FROM generate_series(1,36000) i
+        """)
+        )
+        conn.exec_driver_sql("ANALYZE risk_observations")
+        conn.exec_driver_sql(f"SET LOCAL ROLE {role}")
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+        statement = "history_query_" + uuid.uuid4().hex
+        conn.exec_driver_sql(f"""
+            PREPARE {statement}(varchar,varchar) AS
+            SELECT amount,requested_at_hour,merchant_name,merchant_category,requested_at_iso
+            FROM risk_observations
+            WHERE agent_id=$1 AND requested_at_iso<=$2
+            ORDER BY requested_at_iso DESC,transaction_id DESC LIMIT 200
+        """)
+        execute = f"EXECUTE {statement}('agent_2','2026-12-31T12:00:00+00:00')"
+        try:
+            assert not conn.exec_driver_sql(execute).all()
+            conn.exec_driver_sql("""SET LOCAL sentinel.scope = '{"role":"service"}'""")
+            doc = conn.exec_driver_sql(
+                "EXPLAIN (ANALYZE, FORMAT JSON) " + execute
+            ).scalar_one()
+
+            def nodes(plan):
+                yield plan
+                for child in plan.get("Plans", []):
+                    yield from nodes(child)
+
+            scans = [
+                node
+                for node in nodes(doc[0]["Plan"])
+                if node.get("Relation Name") == "risk_observations"
+            ]
+            assert len(scans) == 1
+            assert scans[0]["Actual Rows"] == 200
+            assert scans[0]["Index Name"] == "ix_risk_observations_recent"
+            for scope in ("owner", "reviewer", "agent", "service"):
+                conn.execute(
+                    sa.text("SET LOCAL sentinel.scope = :scope"),
+                    {"scope": '{"role":"' + scope + '"}'},
+                )
+                assert len(conn.exec_driver_sql(execute).all()) == (
+                    200 if scope == "service" else 0
+                )
+        finally:
+            conn.exec_driver_sql(f"DEALLOCATE {statement}")
