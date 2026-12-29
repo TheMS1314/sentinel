@@ -38,6 +38,7 @@ from app.models.db import (
     IntelligenceAssessment,
     PaymentRecord,
     payment_exposure,
+    risk_observations,
     attempt_minutes,
     use_payment_exposure,
 )
@@ -243,7 +244,24 @@ _RISK_HISTORY = (
         TransactionRecord.requested_at_iso <= bindparam("risk_before"),
         PaymentRecord.state.in_(_APPROVED_STATES),
     )
-    .order_by(TransactionRecord.requested_at_iso.desc())
+    .order_by(TransactionRecord.requested_at_iso.desc(), TransactionRecord.id.desc())
+    .limit(200)
+)
+
+_observation = risk_observations.c
+_PROJECTED_RISK_HISTORY = (
+    select(
+        _observation.amount,
+        _observation.requested_at_hour,
+        _observation.merchant_name,
+        _observation.merchant_category,
+        _observation.requested_at_iso,
+    )
+    .where(
+        _observation.agent_id == bindparam("risk_agent"),
+        _observation.requested_at_iso <= bindparam("risk_before"),
+    )
+    .order_by(_observation.requested_at_iso.desc(), _observation.transaction_id.desc())
     .limit(200)
 )
 
@@ -409,9 +427,10 @@ class AuditLogger:
             rows = rows.filter(PaymentRecord.state.in_(_APPROVED_STATES))
         if before:
             rows = rows.filter(TransactionRecord.requested_at_iso <= before)
-        rows = (
-            rows.order_by(TransactionRecord.requested_at_iso.desc()).limit(limit).all()
-        )
+        rows = rows.order_by(TransactionRecord.requested_at_iso.desc())
+        if approved_only:
+            rows = rows.order_by(TransactionRecord.id.desc())
+        rows = rows.limit(limit).all()
         items = []
         for row in rows:
             values = dict(zip(fields, row[: len(fields)], strict=True))
@@ -511,7 +530,7 @@ class AuditLogger:
         callers needing decision details, intent or replay.
         """
         rows = self.db.execute(
-            _RISK_HISTORY,
+            _PROJECTED_RISK_HISTORY if use_payment_exposure(self.db) else _RISK_HISTORY,
             {"risk_agent": agent_id, "risk_before": timestamp.isoformat()},
         )
         return [

@@ -124,7 +124,7 @@ def provision(engine, role, password):
                 )
             cursor.execute(
                 sql.SQL(
-                    "GRANT SELECT ON public.ledger_transfers, public.payment_exposure, public.attempt_minutes TO {}"
+                    "GRANT SELECT ON public.ledger_transfers, public.payment_exposure, public.attempt_minutes, public.risk_observations TO {}"
                 ).format(sql.Identifier(role))
             )
             for table in TABLES:
@@ -210,6 +210,17 @@ def validate(db):
     """)
     ).scalar_one():
         raise RuntimeError("Unsafe payment exposure grants or missing trigger")
+    if db.execute(
+        text("""
+        SELECT NOT has_table_privilege(current_user,'public.risk_observations','SELECT')
+            OR has_table_privilege(current_user,'public.risk_observations','DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege(current_user,'public.risk_observations','INSERT,UPDATE')
+            OR NOT (SELECT relrowsecurity FROM pg_class WHERE oid='public.risk_observations'::regclass)
+            OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.payments'::regclass
+              AND tgname='risk_observations_change' AND tgenabled IN ('O','A'))
+    """)
+    ).scalar_one():
+        raise RuntimeError("Unsafe behavioral history grants or missing protection")
     triggers = db.execute(
         text("""
         SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A') AND

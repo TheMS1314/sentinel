@@ -42,7 +42,7 @@ def migration_database(request, tmp_path):
             admin.dispose()
 
 
-def upgrade(url):
+def migrate(url, direction="upgrade", revision="head"):
     result = subprocess.run(
         [
             sys.executable,
@@ -50,14 +50,110 @@ def upgrade(url):
             "alembic",
             "-c",
             str(ROOT / "alembic.ini"),
-            "upgrade",
-            "head",
+            direction,
+            revision,
         ],
         env=dict(os.environ, SENTINEL_DATABASE_URL=url),
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def upgrade(url):
+    migrate(url)
+
+
+def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
+    from app.models.db import (
+        SessionLocal,
+        TransactionRecord,
+        PaymentRecord,
+        DecisionRecord,
+    )
+
+    url, engine = migration_database
+    migrate(url, revision="0016_payment_exposure")
+    with SessionLocal(bind=engine) as db:
+        for state in (
+            "created",
+            "mock",
+            "captured",
+            "unknown",
+            "pending",
+            "processing",
+            "cancelled",
+            "failed",
+            "expired",
+        ):
+            db.add(
+                TransactionRecord(
+                    request_id=state,
+                    agent_id="prior",
+                    merchant_name="shop-" + state,
+                    merchant_category="grocery",
+                    amount=12.34,
+                    requested_at_iso="2026-01-01T00:00:00+00:00",
+                    requested_at_hour=0,
+                    stated_intent="test",
+                )
+            )
+            db.flush()
+            db.add(PaymentRecord(request_id=state, amount_paise=1234, state=state))
+        db.add_all(
+            [
+                DecisionRecord(
+                    request_id=rid,
+                    verdict=verdict,
+                    human_override=override,
+                    reasons=[],
+                    checked_rules=[],
+                    decided_by="fixture",
+                )
+                for rid, verdict, override in [
+                    ("pending", "HOLD", None),
+                    ("created", "HOLD", "APPROVE"),
+                    ("mock", "APPROVE", None),
+                ]
+            ]
+        )
+        db.commit()
+        count = db.scalar(sa.text("SELECT count(*) FROM ledger_transfers"))
+    for attempt in range(2):
+        upgrade(url)
+        with engine.begin() as conn:
+            assert (
+                conn.scalar(sa.text("SELECT count(*) FROM ledger_transfers")) == count
+            )
+            assert conn.scalar(sa.text("SELECT count(*) FROM payments")) == 9
+            indexes = {i["name"] for i in sa.inspect(conn).get_indexes("decisions")}
+            assert ("ix_decisions_open_holds" in indexes) == (
+                engine.dialect.name == "postgresql"
+            )
+            open_holds = sa.text(
+                "SELECT request_id FROM decisions WHERE verdict='HOLD' AND human_override IS NULL"
+            )
+            assert conn.scalars(open_holds).all() == ["pending"]
+            with conn.begin_nested() as check:
+                conn.exec_driver_sql(
+                    "UPDATE decisions SET human_override='BLOCK' WHERE request_id='pending'"
+                )
+                assert not conn.scalars(open_holds).all()
+                check.rollback()
+            if engine.dialect.name == "postgresql":
+                assert conn.execute(
+                    sa.text(
+                        "SELECT merchant_name FROM risk_observations ORDER BY merchant_name"
+                    )
+                ).scalars().all() == ["shop-captured", "shop-created", "shop-mock"]
+            else:
+                assert "risk_observations" not in sa.inspect(conn).get_table_names()
+        if attempt == 0:
+            migrate(url, "downgrade", "0016_payment_exposure")
+            assert "risk_observations" not in sa.inspect(engine).get_table_names()
+            assert "ix_decisions_open_holds" not in {
+                i["name"] for i in sa.inspect(engine).get_indexes("decisions")
+            }
 
 
 def test_adopts_legacy_history_without_executing_payments(migration_database):
@@ -218,6 +314,8 @@ def test_upgrade_preserves_existing_provider_evidence_and_keeps_refresh_opt_in(
 
 
 def test_tenant_directory_and_restricted_reads(migration_database):
+    from datetime import datetime, timezone
+    from app.core.audit_logger import AuditLogger
     from app.models.db import (
         SessionLocal,
         Organization,
@@ -273,7 +371,7 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     decided_by="test",
                 )
             )
-            db.add(PaymentRecord(request_id=key, amount_paise=100))
+            db.add(PaymentRecord(request_id=key, amount_paise=100, state="mock"))
         db.commit()
         assert db.query(Team).count() == 2
     if engine.dialect.name != "postgresql":
@@ -291,6 +389,13 @@ def test_tenant_directory_and_restricted_reads(migration_database):
         )
         conn.commit()
         try:
+            with SessionLocal(bind=conn) as service:
+                service.execute(sa.text(f"SET LOCAL ROLE {role}"))
+                assert (
+                    service.scalar(sa.text("SELECT count(*) FROM risk_observations"))
+                    == 2
+                )
+                service.commit()
             for key in ("a", "b", "a"):
                 with SessionLocal(
                     bind=conn,
@@ -310,6 +415,20 @@ def test_tenant_directory_and_restricted_reads(migration_database):
                     assert (
                         scoped.scalar(sa.text("SELECT count(*) FROM attempt_minutes"))
                         == 0
+                    )
+                    assert (
+                        scoped.scalar(sa.text("SELECT count(*) FROM risk_observations"))
+                        == 0
+                    )
+                    # A real restricted session must still see its own purchases
+                    # through the source join while the service table is hidden.
+                    observations = AuditLogger(scoped).risk_history(
+                        key, datetime(2026, 1, 2, tzinfo=timezone.utc)
+                    )
+                    assert len(observations) == 1
+                    assert not AuditLogger(scoped).risk_history(
+                        "b" if key == "a" else "a",
+                        datetime(2026, 1, 2, tzinfo=timezone.utc),
                     )
                     for model, field in [
                         (Organization, "organization_id"),
@@ -348,3 +467,74 @@ def test_tenant_directory_and_restricted_reads(migration_database):
             conn.exec_driver_sql(f"DROP OWNED BY {role}")
             conn.exec_driver_sql(f"DROP ROLE {role}")
             conn.commit()
+
+
+def test_restricted_history_plan_stops_at_limit_and_rechecks_scope(migration_database):
+    """A reader with RLS must not sort the full history or reuse a prior role."""
+    url, engine = migration_database
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL query plan")
+    upgrade(url)
+    role = "history_" + uuid.uuid4().hex
+    # Use rollback to discard the temporary role, grants and fixture together.
+    with engine.connect() as conn:
+        schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+        assert schema.startswith("migration_")
+        conn.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN NOBYPASSRLS")
+        conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON risk_observations TO {role}")
+        # Seed the read model directly here to isolate planner selectivity.
+        # The transition tests exercise membership via actual payment writes.
+        conn.execute(
+            sa.text("""
+            INSERT INTO risk_observations(transaction_id,agent_id,requested_at_iso,
+                amount,requested_at_hour,merchant_name,merchant_category)
+            SELECT i,'agent_'||mod(i,4),
+                   to_char(timestamp '2026-11-11 12:00' + i * interval '50 milliseconds',
+                           'YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00',
+                   1,12,'Market Sample Merchant','grocery'
+            FROM generate_series(1,36000) i
+        """)
+        )
+        conn.exec_driver_sql("ANALYZE risk_observations")
+        conn.exec_driver_sql(f"SET LOCAL ROLE {role}")
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+        statement = "history_query_" + uuid.uuid4().hex
+        conn.exec_driver_sql(f"""
+            PREPARE {statement}(varchar,varchar) AS
+            SELECT amount,requested_at_hour,merchant_name,merchant_category,requested_at_iso
+            FROM risk_observations
+            WHERE agent_id=$1 AND requested_at_iso<=$2
+            ORDER BY requested_at_iso DESC,transaction_id DESC LIMIT 200
+        """)
+        execute = f"EXECUTE {statement}('agent_2','2026-12-31T12:00:00+00:00')"
+        try:
+            assert not conn.exec_driver_sql(execute).all()
+            conn.exec_driver_sql("""SET LOCAL sentinel.scope = '{"role":"service"}'""")
+            doc = conn.exec_driver_sql(
+                "EXPLAIN (ANALYZE, FORMAT JSON) " + execute
+            ).scalar_one()
+
+            def nodes(plan):
+                yield plan
+                for child in plan.get("Plans", []):
+                    yield from nodes(child)
+
+            scans = [
+                node
+                for node in nodes(doc[0]["Plan"])
+                if node.get("Relation Name") == "risk_observations"
+            ]
+            assert len(scans) == 1
+            assert scans[0]["Actual Rows"] == 200
+            assert scans[0]["Index Name"] == "ix_risk_observations_recent"
+            for scope in ("owner", "reviewer", "agent", "service"):
+                conn.execute(
+                    sa.text("SET LOCAL sentinel.scope = :scope"),
+                    {"scope": '{"role":"' + scope + '"}'},
+                )
+                assert len(conn.exec_driver_sql(execute).all()) == (
+                    200 if scope == "service" else 0
+                )
+        finally:
+            conn.exec_driver_sql(f"DEALLOCATE {statement}")

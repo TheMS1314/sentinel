@@ -108,6 +108,14 @@ class TransactionRecord(Base):
 
 class DecisionRecord(Base):
     __tablename__ = "decisions"
+    # request_id also supports the row-security lookup on scoped reads.
+    __table_args__ = (
+        Index(
+            "ix_decisions_open_holds",
+            "request_id",
+            postgresql_where=text("verdict = 'HOLD' AND human_override IS NULL"),
+        ).ddl_if(dialect="postgresql"),
+    )
     id = Column(Integer, primary_key=True)
     request_id = Column(
         String,
@@ -502,15 +510,18 @@ class ApprovalDelivery(Base):
 
 from app.models.ledger_v1 import tables as ledger_tables
 from app.models.exposure_v1 import table as exposure_table, attempts_table
+from app.models.risk_observations_v1 import table as risk_observations_table
 
 _pg_metadata = Base.metadata if engine.dialect.name == "postgresql" else MetaData()
 payment_exposure = exposure_table(_pg_metadata)
 attempt_minutes = attempts_table(_pg_metadata)
+risk_observations = risk_observations_table(_pg_metadata)
 
 _lines, _journal = ledger_tables(Base.metadata)
 
 
 def use_payment_exposure(db):
+    """Gate all service-only, payment-derived PostgreSQL projections."""
     # Only service sessions with the scope listener may read the projection.
     # Scoped readers continue to use their RLS-filtered payment records.
     return (
