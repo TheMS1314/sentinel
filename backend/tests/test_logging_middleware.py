@@ -80,3 +80,53 @@ def test_non_http_passthrough(kind):
         logging_middleware.StructuredLoggingMiddleware(app)(scope, receive, send)
     )
     assert calls == [({"type": kind}, receive, send)]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_worker_payment_times_are_request_local(monkeypatch, enabled):
+    from app.core.payment_timing import phase
+
+    logs = {}
+
+    def record(line):
+        data = json.loads(line)
+        logs[data["request_id"]] = data
+
+    monkeypatch.setattr(logging_middleware.logger, "info", record)
+    monkeypatch.setenv("SENTINEL_PROFILE_PAYMENTS", "1" if enabled else "0")
+
+    def work(label):
+        with phase(label):
+            pass
+
+    async def app(scope, receive, send):
+        await asyncio.to_thread(work, scope["state"]["request_id"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    middleware = logging_middleware.StructuredLoggingMiddleware(app)
+
+    async def send(message):
+        assert len(message["headers"]) == 1
+
+    async def run(label, path="/transactions/evaluate"):
+        await middleware(
+            {
+                "type": "http",
+                "path": path,
+                "query_string": b"",
+                "method": "POST",
+                "headers": [(b"x-request-id", label.encode())],
+            },
+            None,
+            send,
+        )
+
+    async def concurrent():
+        await asyncio.gather(
+            run("authorization"), run("dispatch"), run("other", "/health")
+        )
+
+    asyncio.run(concurrent())
+    assert "payment_ms" not in logs["other"]
+    for name in ("authorization", "dispatch"):
+        assert set(logs[name].get("payment_ms", {})) == ({name} if enabled else set())

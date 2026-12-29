@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from threading import RLock
 from sqlalchemy import text
+from app.core.payment_timing import phase
 
 _local = RLock()  # SQLite is used only by isolated unit tests.
 
@@ -22,9 +23,11 @@ def agent_transaction(db, agent_id, *, shared=False):
                     if shared
                     else "SELECT pg_advisory_xact_lock(:key)"
                 )
-                db.execute(text(statement), {"key": key})
+                with phase("guard_lock" if shared else "agent_lock"):
+                    db.execute(text(statement), {"key": key})
             yield
-            db.commit()
+            with phase("claim_commit" if shared else "authorization_commit"):
+                db.commit()
         except BaseException:
             db.rollback()
             raise

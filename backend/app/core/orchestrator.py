@@ -24,6 +24,7 @@ from app.core.behavioral_baseline import BehavioralBaseline
 from app.core.risk_score import RiskScorer
 from app.core.validation import validate_request, validate_policy, paise, utc_timestamp
 from app.core.locking import agent_transaction
+from app.core.payment_timing import phase
 from app.core.budgets import organization_for_policy, shared_check, rejection
 from app.core.intelligence import utc
 from app.core.settings import deployment_dispatch_paused, integer
@@ -240,7 +241,8 @@ class SentinelOrchestrator:
                 actor_version=actor_version,
             )
         if outcome.verdict == "APPROVE" and execute_payment:
-            self.dispatch_payment(request.request_id)
+            with phase("dispatch"):
+                self.dispatch_payment(request.request_id)
         return outcome
 
     def _evaluate_locked(
@@ -254,7 +256,7 @@ class SentinelOrchestrator:
         work_lease=None,
         actor_version=1,
     ):
-        with agent_transaction(self.db, request.agent_id):
+        with phase("authorization"), agent_transaction(self.db, request.agent_id):
             principal = None
             if actor_id != "internal" and database_authority():
                 principal = locked_authority(self.db, actor_id)
@@ -399,7 +401,7 @@ class SentinelOrchestrator:
                         else []
                     )
                 self.audit.log_transaction(
-                    request, scenario_tag, actor_id, actor_version
+                    request, scenario_tag, actor_id, actor_version, return_record=False
                 )
                 if decision.verdict == "APPROVE":
                     score = self.risk_scorer.evaluate(
@@ -479,7 +481,7 @@ class SentinelOrchestrator:
     def dispatch_payment(self, request_id):
         # A durable pending row is an outbox entry. Claim before external IO.
         # Unknown outcomes must be reconciled, NEVER blindly resubmitted.
-        with dispatch_transaction(self.db, request_id) as guard:
+        with phase("claim"), dispatch_transaction(self.db, request_id) as guard:
             context = dispatch_context(self.db, request_id)
             if context is None:
                 return {"status": "not_sent"}
@@ -522,7 +524,8 @@ class SentinelOrchestrator:
         # A freeze cannot recall a call already claimed. The global guard lock
         # is released before IO and the claim is visible to subsequent checks.
         try:
-            result = self.gateway.create_order(amount, request_id, notes)
+            with phase("gateway"):
+                result = self.gateway.create_order(amount, request_id, notes)
         except Exception:
             result = {"status": "unknown", "order_id": None}
         if not isinstance(result, dict):
@@ -539,16 +542,19 @@ class SentinelOrchestrator:
         # A concurrent capture or reconciliation wins even if it commits while
         # this update is waiting. Recovery may have marked a slow call unknown.
         order_id = result.get("order_id")
-        if not self.audit.record_dispatch_result(
-            request_id, status, order_id, result.get("error")
-        ):
+        with phase("record_result"):
+            applied = self.audit.record_dispatch_result(
+                request_id, status, order_id, result.get("error")
+            )
+        if not applied:
             status, order_id = (
                 self.db.query(PaymentRecord.state, PaymentRecord.order_id)
                 .filter_by(request_id=request_id)
                 .with_for_update()
                 .one()
             )
-        self.db.commit()
+        with phase("result_commit"):
+            self.db.commit()
         return {"status": status, "order_id": order_id}
 
     def resolve_hold(

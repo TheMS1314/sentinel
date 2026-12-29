@@ -683,3 +683,43 @@ def test_profile_assessment_uses_trusted_time_and_minimal_history(db, mapped):
         clocks = [sql for sql in statements if "clock_timestamp()" in sql]
         assert len(clocks) == 1
         assert "merchant_risk_profiles" in clocks[0]
+
+
+def test_profile_preserves_claim_and_commit_boundaries(db):
+    from app.core.payment_timing import capture
+    from app.models.db import TransactionRecord
+
+    policy = make_policy(db)
+    worker = SentinelOrchestrator(db)
+    req = request(policy)
+
+    def gateway(*args):
+        assert not db.in_transaction()
+        with SessionLocal() as observer:
+            assert observer.get(PaymentRecord, req.request_id).state == "processing"
+            assert observer.get(DispatchClaim, req.request_id).amount_paise == 2929
+        return {"status": "mock", "order_id": "mock_" + uid()}
+
+    worker.gateway.create_order = gateway
+    with capture() as times:
+        assert (
+            worker.evaluate_transaction(policy, req, scenario_tag="probe").verdict
+            == "APPROVE"
+        )
+    assert times["authorization"] >= times["authorization_commit"] > 0
+    assert times["dispatch"] >= times["claim"] >= times["claim_commit"] > 0
+    assert times["dispatch"] >= times["gateway"] + times["result_commit"]
+    if engine.dialect.name == "postgresql":
+        assert (
+            times["agent_lock"] > 0
+            and times["guard_lock"] > 0
+            and times["claim_lock"] > 0
+        )
+    assert db.get(PaymentRecord, req.request_id).state == "mock"
+    tx = db.query(TransactionRecord).filter_by(request_id=req.request_id).one()
+    assert tx.scenario_tag == "probe" and tx.created_at is not None
+    assert tx.submitted_by == "internal" and tx.submitted_credential_version == 1
+    assert (
+        tx.stated_intent == req.stated_intent
+        and tx.raw_agent_goal == req.raw_agent_goal
+    )

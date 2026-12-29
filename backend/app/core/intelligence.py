@@ -2,11 +2,13 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import bindparam, func, select, text
-from sqlalchemy.orm import joinedload
+from app.core.payment_timing import phase
+from sqlalchemy import case, bindparam, func, select, text
+from sqlalchemy.orm import joinedload, load_only
 from app.core.locking import agent_transaction
 from app.core.validation import merchant_key
 from app.models.db import (
+    DecisionRecord,
     MerchantRiskProfile,
     PaymentRecord,
     ThreatIndicator,
@@ -220,10 +222,44 @@ _GUARD = (
     .where(DispatchGuard.id == 1)
     .execution_options(populate_existing=True)
 )
+# GUARD_LOCK is already held. Even a missing guard must take the per-request
+# lock, so anchor this query on one row. Read payment state in a NEW statement
+# after the lock returns to see a concurrent winner at READ COMMITTED.
+_CAPPED = DispatchGuard.max_dispatches.is_not(
+    None
+) | DispatchGuard.max_amount_paise.is_not(None)
+_LOCK_CLAIM = (
+    select(
+        DispatchGuard,
+        func.pg_advisory_xact_lock(
+            case((_CAPPED, 1), else_=2),
+            case((_CAPPED, 0), else_=func.hashtext(bindparam("rid"))),
+        ),
+    )
+    .select_from(select(1).subquery())
+    .outerjoin(DispatchGuard, DispatchGuard.id == 1)
+    .execution_options(populate_existing=True)
+)
 _DISPATCH = (
     select(TransactionRecord, PaymentRecord)
     .join(PaymentRecord, PaymentRecord.request_id == TransactionRecord.request_id)
-    .options(joinedload(TransactionRecord.decision))
+    .options(
+        load_only(
+            TransactionRecord.request_id,
+            TransactionRecord.agent_id,
+            TransactionRecord.merchant_id,
+            TransactionRecord.merchant_name,
+            TransactionRecord.submitted_by,
+            TransactionRecord.submitted_credential_version,
+        ),
+        joinedload(TransactionRecord.decision).load_only(
+            DecisionRecord.policy_snapshot,
+            DecisionRecord.policy_id,
+            DecisionRecord.approval_workflow,
+            DecisionRecord.human_override,
+            DecisionRecord.resolved_by,
+        ),
+    )
     .execution_options(populate_existing=True)
     .where(TransactionRecord.request_id == bindparam("dispatch_id"))
 )
@@ -238,21 +274,11 @@ _LOCKED_POLICY = (
 def dispatch_transaction(db, request_id):
     """Exclude control changes until commit, including creation of the first guard."""
     with agent_transaction(db, GUARD_LOCK, shared=True):
-        guard = db.scalar(_GUARD)
-        capped = guard is not None and (
-            guard.max_dispatches is not None or guard.max_amount_paise is not None
-        )
         if db.bind.dialect.name == "postgresql":
-            # Two-key locks occupy a separate namespace from agent/control locks.
-            # Take this before reading payment state or checking expiry. A hash
-            # collision only serializes two unrelated claims.
-            if capped:
-                db.execute(text("SELECT pg_advisory_xact_lock(1, 0)"))
-            else:
-                db.execute(
-                    text("SELECT pg_advisory_xact_lock(2, hashtext(:rid))"),
-                    {"rid": request_id},
-                )
+            with phase("claim_lock"):
+                guard, _ = db.execute(_LOCK_CLAIM, {"rid": request_id}).one()
+        else:
+            guard = db.scalar(_GUARD)
         yield guard
 
 

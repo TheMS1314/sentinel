@@ -108,6 +108,26 @@ Choose distinct logical CPU IDs allowed inside the containers. The overlay uses 
 
 Affinity does not reserve cores. PostgreSQL, Redis, Nginx, the load driver and other host processes can still compete for them. Compare multiple runs on the same host with fresh volumes, identical arrival schedules and the same quota. The eight client slots and capacity thresholds apply in both modes.
 
+### Payment timing breakdown
+
+The disposable Compose CI overlay sets `SENTINEL_PROFILE_PAYMENTS=1`. Other deployments leave it off by default. The evaluation endpoint adds cumulative milliseconds to the existing structured access log, with no new request or payment attributes. The full HTTP report aggregates allowlisted entries in `response_timings → stage → replicas → replica → verdict → payment_ms`. Compare each phase's count to the paired response count. Missing phases are absent, never treated as zero.
+
+| Timer | Includes |
+| --- | --- |
+| authorization | Locked evaluation including reservation and commit. A second pass after semantic review adds to the same timer. |
+| agent_lock | Acquisition call for the per-agent advisory lock |
+| authorization_commit | Authorization session commit |
+| dispatch | Entire synchronous dispatch, including the payment gateway |
+| claim | Emergency controls, authority checks, durable payment claim and commit |
+| guard_lock | Shared advisory lock for dispatch controls |
+| claim_lock | Guard lookup plus acquisition of the request or capped global claim lock |
+| claim_commit | Commit before external I/O |
+| gateway | Payment adapter call, using a mock in CI |
+| record_result | Conditional write of the gateway outcome |
+| result_commit | Commit after recording the outcome |
+
+Timers overlap. Do not sum their percentiles. Commit durations include session work, and lock durations include client scheduling, database round trips and any connection checkout. To confirm database blocking, correlate a slow interval with PostgreSQL wait events and blocking sessions. Clock lag and occupied driver slots remain separate in the stage report.
+
 ### Other dependency drills
 
 The same stack checks Redis and PostgreSQL outage behavior, readiness, liveness and recovery separately. It does not inject failures during the timed burst. Before claiming capacity, repeat full-duration tests through the deployed HTTP path with representative histories, monitor pool and lock waits, test recovery under traffic and compare repeated runs on agreed hardware. Keep the existing SQLite pipeline benchmark separate.
