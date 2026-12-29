@@ -159,6 +159,15 @@ def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
         "snapshot",
         lambda _, prefix: [r for k, r in rows.items() if k.startswith(prefix)],
     )
+    timed = []
+
+    def timed_http(label):
+        def send(path, body, *, key):
+            timed.append(label)
+            return http(path, body, key=key)
+
+        return send
+
     policy = {"velocity_max_count": 1000}
     report = workload.run(
         http,
@@ -167,8 +176,10 @@ def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
         policy,
         lambda rid: dict(request_id=rid),
         profile="pilot",
+        timed_http=timed_http,
         checkpoint=lambda obj: checkpoints.append(json.dumps(obj)),
     )
+    assert timed == ["steady"] * (36000 - drop) + ["burst"] * (6000 - drop)
     assert calls == [(20, 1800, 8), (100, 60, 8)]
     assert len(agents) == 4 and policy == {"velocity_max_count": 1000}
     assert report["reconciled_requests"] == 42008 - 2 * drop

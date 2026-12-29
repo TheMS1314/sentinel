@@ -1,0 +1,60 @@
+"""Join pilot responses to server logs after the timed stages, in memory only."""
+
+from collections import Counter, defaultdict
+import json
+from math import isfinite
+
+from app.loadtest.paced import percentiles
+
+
+def summarize_responses(responses, lines):
+    """Report paired durations only for unambiguous, successful evaluations."""
+    counts = Counter(trace for _, trace, _, _ in responses)
+    matched = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        trace = row.get("request_id")
+        if not isinstance(trace, str) or not trace or counts[trace] != 1:
+            continue
+        if row.get("method") != "POST" or row.get("path") != "/transactions/evaluate":
+            continue
+        if trace in matched:
+            matched[trace] = None
+            continue
+        replica, ms = row.get("instance_id"), row.get("duration_ms")
+        matched[trace] = None
+        if (
+            row.get("status_code") == 200
+            and replica in ("backend1", "backend2")
+            and type(ms) in (float, int)
+            and 0 <= ms <= 1e9
+            and isfinite(ms)
+        ):
+            matched[trace] = (replica, ms)
+
+    stages = {}
+    groups = defaultdict(list)
+    for stage, trace, elapsed, outcome in responses:
+        summary = stages.setdefault(stage, dict(responses=0, paired=0, replicas={}))
+        summary["responses"] += 1
+        match = matched.get(trace)
+        if not match or outcome not in ("APPROVE", "BLOCK"):
+            continue
+        replica, server = match
+        summary["paired"] += 1
+        groups[stage, replica, outcome].append((server, elapsed - server))
+
+    for (stage, replica, outcome), pairs in sorted(groups.items()):
+        server, remainder = zip(*pairs)
+        by_replica = stages[stage]["replicas"].setdefault(replica, {})
+        by_replica[outcome] = dict(
+            count=len(pairs),
+            server_to_headers=percentiles(server),
+            outside_server_timer=percentiles(remainder),
+        )
+    return stages

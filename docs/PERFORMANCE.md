@@ -57,6 +57,13 @@ Read `timings.http_authorization` in the container-acceptance artifact. Recovery
 
 Run **HTTP authorization pilot** from the Actions tab to create a fresh Compose project and download the `http-pilot` artifact. Allow about 31 minutes for traffic plus build, reconciliation and recovery time. The manual workflow has a 50-minute limit. Normal pull request CI retains the short HTTP test.
 
+The Compose gateway uses Nginx `least_conn` across its two API replicas. This favors the replica with fewer active connections when a payment takes longer than a block. Idle keepalive sockets do not count as active work. Kubernetes routes through a single Service address and does not use this Compose policy.
+
+The full pilot joins timed HTTP responses to existing structured API logs after recovery. In `response_timings`, compare `paired` with `responses` for each stage before interpreting the distributions. Missing, malformed or ambiguous records reduce coverage. Unavailable logs do not change admission or financial checks. The report contains aggregates by replica and verdict, with no raw log lines or correlation IDs.
+
+- `server_to_headers` measures API middleware entry through response start.
+- `outside_server_timer` subtracts the server duration from **each** matching client duration before computing percentiles. It includes client serialization and decoding, transport, proxying, scheduling outside the middleware and body transfer. It cannot isolate network latency. Percentiles of these two distributions do not add up to end-to-end percentiles.
+
 For a local run, start in a fresh disposable checkout with Python 3.12, Docker Compose, OpenSSL and port 8000 free. This procedure creates test credentials and removes the isolated project and volumes on exit. Discard the checkout after saving the JSON report.
 
 ```bash
