@@ -108,6 +108,14 @@ class TransactionRecord(Base):
 
 class DecisionRecord(Base):
     __tablename__ = "decisions"
+    # request_id also supports the row-security lookup on scoped reads.
+    __table_args__ = (
+        Index(
+            "ix_decisions_open_holds",
+            "request_id",
+            postgresql_where=text("verdict = 'HOLD' AND human_override IS NULL"),
+        ).ddl_if(dialect="postgresql"),
+    )
     id = Column(Integer, primary_key=True)
     request_id = Column(
         String,

@@ -153,11 +153,15 @@ PostgreSQL revision `0017_risk_observations` maintains a row for each transactio
 - Tied request timestamps use the larger transaction ID first on both paths. Earlier versions left that tie unspecified, so the selected 200 can change for a tie at the cutoff. The timestamp filter remains inclusive.
 - To exercise source parity, run `python -m pytest backend/tests/test_risk_observations.py backend/tests/test_migrations.py backend/tests/test_db_privileges.py` with a dedicated PostgreSQL test database. The suite checks historical cutoffs, ties, mixed payment states, other agents, rollbacks, restricted access, rebuilds and recovery drift. Synthetic checks do not establish production capacity.
 
-### Deploying revision 0017
+### Monitoring open holds
 
-1. Drain API and background writers, take a verified backup and measure the available storage. The PostgreSQL migration holds a payment write lock while it backfills from the complete ledger and installs the trigger. Rehearse the migration with a representative restored database. Allow for the new table, two indexes, WAL and backup growth.
-2. Upgrade Alembic through `0017_risk_observations` using the schema owner. Reapply restricted runtime grants and deploy matching API and worker builds. SQLite advances the revision without adding the PostgreSQL table.
+The operations monitor and review dashboard count decisions where the original verdict is HOLD and no override exists. PostgreSQL revision `0018_review_backlog` adds a partial index on request ID for just those rows. PostgreSQL automatically adds new holds and removes them on resolution. All row security and alert thresholds still apply. A large unresolved queue can still make the count expensive.
+
+### Deploying revisions 0017 and 0018
+
+1. Drain API and background writers, take a verified backup and measure the available storage. The PostgreSQL migration holds a payment write lock while it backfills from the complete ledger and installs the trigger. Rehearse the migration with a representative restored database. Allow for the new table, its two indexes, the partial index on decisions, WAL and backup growth. Index creation also takes a write lock on decisions.
+2. Upgrade Alembic through `0018_review_backlog` using the schema owner. Reapply restricted runtime grants and deploy matching API and worker builds. SQLite advances the revision without adding the PostgreSQL table.
 3. Run the [paused recovery check](RECOVERY.md). Resolve any `risk_history_mismatch` finding. Confirm startup validates the enabled trigger, row security and read-only runtime grants. Resume traffic only after reconciliation and rollout approval.
-4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes only this projection, its index and maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
+4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes the partial index, the projection and its maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
 
 For a controlled comparison, use fresh databases, the same eight driver workers, pinned replica placement and identical payment mocks. Compare scheduled p95, late and saturated drops, failed responses and recovery separately. PostgreSQL operators can inspect execution plans with `EXPLAIN (ANALYZE, BUFFERS)` on a disposable clone. Measure the new trigger's payment write cost alongside read savings. A faster lookup alone cannot establish a zero-drop HTTP result.

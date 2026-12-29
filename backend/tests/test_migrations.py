@@ -65,7 +65,12 @@ def upgrade(url):
 
 
 def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
-    from app.models.db import SessionLocal, TransactionRecord, PaymentRecord
+    from app.models.db import (
+        SessionLocal,
+        TransactionRecord,
+        PaymentRecord,
+        DecisionRecord,
+    )
 
     url, engine = migration_database
     migrate(url, revision="0016_payment_exposure")
@@ -95,6 +100,23 @@ def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
             )
             db.flush()
             db.add(PaymentRecord(request_id=state, amount_paise=1234, state=state))
+        db.add_all(
+            [
+                DecisionRecord(
+                    request_id=rid,
+                    verdict=verdict,
+                    human_override=override,
+                    reasons=[],
+                    checked_rules=[],
+                    decided_by="fixture",
+                )
+                for rid, verdict, override in [
+                    ("pending", "HOLD", None),
+                    ("created", "HOLD", "APPROVE"),
+                    ("mock", "APPROVE", None),
+                ]
+            ]
+        )
         db.commit()
         count = db.scalar(sa.text("SELECT count(*) FROM ledger_transfers"))
     for attempt in range(2):
@@ -104,6 +126,20 @@ def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
                 conn.scalar(sa.text("SELECT count(*) FROM ledger_transfers")) == count
             )
             assert conn.scalar(sa.text("SELECT count(*) FROM payments")) == 9
+            indexes = {i["name"] for i in sa.inspect(conn).get_indexes("decisions")}
+            assert ("ix_decisions_open_holds" in indexes) == (
+                engine.dialect.name == "postgresql"
+            )
+            open_holds = sa.text(
+                "SELECT request_id FROM decisions WHERE verdict='HOLD' AND human_override IS NULL"
+            )
+            assert conn.scalars(open_holds).all() == ["pending"]
+            with conn.begin_nested() as check:
+                conn.exec_driver_sql(
+                    "UPDATE decisions SET human_override='BLOCK' WHERE request_id='pending'"
+                )
+                assert not conn.scalars(open_holds).all()
+                check.rollback()
             if engine.dialect.name == "postgresql":
                 assert conn.execute(
                     sa.text(
@@ -115,6 +151,9 @@ def test_risk_history_upgrade_rollback_and_rebuild(migration_database):
         if attempt == 0:
             migrate(url, "downgrade", "0016_payment_exposure")
             assert "risk_observations" not in sa.inspect(engine).get_table_names()
+            assert "ix_decisions_open_holds" not in {
+                i["name"] for i in sa.inspect(engine).get_indexes("decisions")
+            }
 
 
 def test_adopts_legacy_history_without_executing_payments(migration_database):
