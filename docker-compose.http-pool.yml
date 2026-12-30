@@ -1,0 +1,7 @@
+# Reserve ten PostgreSQL sessions per API replica before the timed stages.
+services:
+  backend1: &warm
+    environment:
+      SENTINEL_DB_WARM_CONNECTIONS: '10'
+      SENTINEL_DB_RECYCLE_SECONDS: '0'
+  backend2: *warm

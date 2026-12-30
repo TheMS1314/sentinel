@@ -1,6 +1,7 @@
 """Small validated runtime limits. Invalid configuration fails startup, not a payment."""
 
 import os
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.engine import make_url
 
@@ -38,10 +39,26 @@ def database_options(url):
         "pool_size": integer("SENTINEL_DB_POOL_SIZE", 10, maximum=100),
         "max_overflow": integer("SENTINEL_DB_OVERFLOW", 0, minimum=0, maximum=100),
         "pool_timeout": integer("SENTINEL_DB_POOL_TIMEOUT_SECONDS", 3, maximum=30),
-        "pool_recycle": 300,
+        "pool_recycle": integer(
+            "SENTINEL_DB_RECYCLE_SECONDS", 300, minimum=0, maximum=86400
+        )
+        or -1,
         "pool_use_lifo": True,
         "connect_args": {"connect_timeout": 3, "options": options},
     }
+
+
+def warm_database_pool(engine):
+    """Reserve distinct connections before serving, releasing all on partial failure."""
+    if engine.dialect.name != "postgresql":
+        return
+    count = integer(
+        "SENTINEL_DB_WARM_CONNECTIONS", 0, minimum=0, maximum=engine.pool.size()
+    )
+    with ExitStack() as stack:
+        for _ in range(count):
+            connection = stack.enter_context(engine.connect())
+            connection.exec_driver_sql("SELECT 1").scalar_one()
 
 
 def deployment_dispatch_paused():

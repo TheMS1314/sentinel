@@ -222,3 +222,9 @@ The operations monitor and review dashboard count decisions where the original v
 4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes the partial index, the projection and its maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
 
 For a controlled comparison, use fresh databases, the same eight driver workers, pinned replica placement and identical payment mocks. Compare scheduled p95, late and saturated drops, failed responses and recovery separately. PostgreSQL operators can inspect execution plans with `EXPLAIN (ANALYZE, BUFFERS)` on a disposable clone. Measure the new trigger's payment write cost alongside read savings. A faster lookup alone cannot establish a zero-drop HTTP result.
+
+### PostgreSQL pool warmup
+
+Select `warm_pool` or append `docker-compose.http-pool.yml` to the pilot Compose files. This profile reserves ten connections per replica during startup and probes each with `SELECT 1`. It sets `SENTINEL_DB_WARM_CONNECTIONS=10` (default 0, bounded by the configured pool size) and `SENTINEL_DB_RECYCLE_SECONDS=0` (default 300, zero disables age-based recycling). Checkout health checks remain enabled. An unavailable connection can still require replacement. Budget for all replica pools, overflow, migrations, and administrative connections before enabling this profile.
+
+Compare `database.before` and `database.after` for the runtime role's session count and newest session start time. A newer start indicates at least one new session still present at sampling time. These snapshots cannot count short-lived reconnects or establish that a particular request waited on a connection.

@@ -246,6 +246,8 @@ async def provider_refresh_loop(stop):
 @asynccontextmanager
 async def lifespan(app):
     from app.core.env import validate_environment
+    from app.models.db import engine
+    from app.core.settings import warm_database_pool
 
     validate_environment(serving=True)
     deployment_dispatch_paused()  # Reject invalid restore controls before workers start.
@@ -254,8 +256,6 @@ async def lifespan(app):
     from app.core.razorpay_gateway import RazorpayGateway
 
     if os.environ.get("SENTINEL_ENV") == "production":
-        from app.models.db import engine
-
         if engine.dialect.name != "postgresql":
             raise RuntimeError("Production profile requires PostgreSQL")
         if LLMClient().mock_mode:
@@ -339,6 +339,7 @@ async def lifespan(app):
         raise RuntimeError(
             "Production requires a configured operational alert destination"
         )
+    await asyncio.to_thread(warm_database_pool, engine)
     await eval_queue.start()
     stop = asyncio.Event()
     task = asyncio.create_task(recover_outbox(stop))

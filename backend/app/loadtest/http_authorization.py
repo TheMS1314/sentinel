@@ -350,6 +350,10 @@ def database_profile(compose):
     """Snapshot cluster counters outside traffic on the disposable pilot server."""
     query = """
         SELECT json_build_object(
+            'runtime_connections',(SELECT count(*) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'),
+            'latest_runtime_start',(SELECT max(backend_start) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'),
             'shared_buffers',current_setting('shared_buffers'),
             'wal_buffers',current_setting('wal_buffers'),
             'wal_compression',current_setting('wal_compression'),
