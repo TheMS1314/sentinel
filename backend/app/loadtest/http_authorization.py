@@ -127,6 +127,7 @@ def run(
     timed_http=None,
     traces=None,
     isolated=False,
+    warm_connection=None,
 ):
     stages = PROFILES[profile]
     if profile == "pilot":
@@ -139,6 +140,7 @@ def run(
     keys = {}
     expected = {}
     report = {
+        "run_id": uuid.uuid4().hex,
         "profile": profile,
         "agents": len(agents),
         "gateway": "mock",
@@ -225,7 +227,13 @@ def run(
             )
 
         metrics = measure(
-            offer, rate=rate, seconds=seconds, workers=8, trace=trace, isolated=isolated
+            offer,
+            rate=rate,
+            seconds=seconds,
+            workers=8,
+            trace=trace,
+            isolated=isolated,
+            warm_connection=warm_connection,
         )
         if trace:
             if trace.held or trace.events != metrics["dropped_saturated"]:

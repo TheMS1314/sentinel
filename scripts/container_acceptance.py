@@ -201,6 +201,7 @@ if pilot:
             ),
             traces=traces,
             isolated=isolated,
+            warm_connection=connections.warm if connections else None,
         )
     finally:
         if connections:

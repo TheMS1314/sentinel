@@ -236,3 +236,18 @@ For a provisional approval with prior payment history, PostgreSQL service sessio
 Registered merchant checks take shared row locks during evaluation and dispatch. Independent readers can proceed while edits still wait. After the dispatch guard and claim locks, PostgreSQL reads the database clock with the payment context. The conditional pending-to-processing update checks expiration again after authority and merchant checks. A missed deadline creates no claim or gateway call. The claim still commits before external I/O.
 
 For comparison with PR #54, enable all five HTTP pilot options. Inspect scheduled latency and saturation alongside authorization, dispatch, claim and commit timings. The synthetic merchant-name workload does not exercise registered merchant row contention. Use the PostgreSQL concurrency tests in `test_merchant_identity.py` for that case.
+
+### Repeatability gate
+
+Predeclare at least two fresh Compose projects on the shared machine and two independent hosted trials at the same revision. Select only `repeat_pinned` in the HTTP workflow to run both hosted trials with all five tuning options enabled. The workflow keeps both artifacts even when one trial misses. For single runs enable all five tuning options, including replica affinity on CPUs 0 and 2. Keep every report, including failed trials. Use the same build, configuration and database initialization throughout. For local runs, save each artifact before starting the next project. Record host and source provenance separately.
+
+The keepalive profile opens a TCP connection on each of the eight worker threads before scheduling each stage. No warmup payment is sent. The paired driver collects pending cyclic garbage before these connections open. Scheduled latency still includes every admission, HTTP request and response. Clock deadlines, rate, stage duration, eight slots, 250 ms p95 limit, synchronous durability and no-retry behavior are unchanged.
+
+From the repository root, run the offline comparison on all the reports in the declared series.
+
+```sh
+PYTHONPATH=backend python -m app.loadtest.repeatability \
+  --local local-a.json local-b.json --hosted hosted-a.json hosted-b.json
+```
+
+A single miss, missing recovery evidence, duplicate run ID, incomplete report or changed profile fails the series. The command checks report consistency and accepts host labels supplied by the operator. It cannot authenticate a report, detect omitted trials or establish a production availability guarantee. Older pilots lack per-run IDs and require a new series.

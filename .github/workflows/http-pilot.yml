@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      repeat_pinned:
+        description: Run two independent trials with all five tuning options enabled
+        type: boolean
+        default: false
       pin_replicas:
         description: Pin backend replicas to logical CPUs 0 and 2
         type: boolean
@@ -26,6 +30,10 @@ permissions:
   contents: read
 jobs:
   http-pilot:
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: ${{ fromJSON(inputs.repeat_pinned && '[1,2]' || '[1]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -38,13 +46,13 @@ jobs:
         with:
           python-version: '3.12'
       - name: Enable separate CPU affinity for each backend
-        if: inputs.pin_replicas
+        if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
       - name: Warm the PostgreSQL pools
-        if: inputs.warm_pool
+        if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"
       - name: Enable buffered PostgreSQL profile
-        if: inputs.buffer_wal
+        if: inputs.repeat_pinned || inputs.buffer_wal
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
@@ -55,12 +63,12 @@ jobs:
           docker compose up -d --build
       - run: python scripts/http_pilot.py
         env:
-          SENTINEL_PILOT_PAIRED: ${{ inputs.paired_clock && '1' || '0' }}
-          SENTINEL_PILOT_KEEPALIVE: ${{ inputs.keepalive && '1' || '0' }}
+          SENTINEL_PILOT_PAIRED: ${{ (inputs.repeat_pinned || inputs.paired_clock) && '1' || '0' }}
+          SENTINEL_PILOT_KEEPALIVE: ${{ (inputs.repeat_pinned || inputs.keepalive) && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: http-pilot
+          name: ${{ inputs.repeat_pinned && format('http-pilot-{0}', matrix.trial) || 'http-pilot' }}
           path: artifacts/http-pilot.json
           if-no-files-found: warn
       - run: docker compose down --volumes --remove-orphans

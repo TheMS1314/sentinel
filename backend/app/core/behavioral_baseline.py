@@ -35,6 +35,7 @@ available data.
 from __future__ import annotations
 from dataclasses import dataclass
 from statistics import mean, stdev
+from math import isfinite
 from typing import Optional
 
 
@@ -102,11 +103,20 @@ class BehavioralBaseline:
                 reason="Insufficient history for a behavioral baseline.",
             )
 
-        baseline_mean = mean(approved_amounts)
-        # stdev needs 2+ points and can be 0 if every past amount was
-        # identical -- guard both, and treat a zero-variance baseline as
-        # "any deviation at all is notable" rather than dividing by zero.
-        baseline_stdev = stdev(approved_amounts) if len(approved_amounts) >= 2 else 0.0
+        # Recurring payments often have an exactly constant amount. Avoid
+        # two rational reductions without approximating near-equal amounts.
+        first = approved_amounts[0]
+        if (
+            type(first) is float
+            and isfinite(first)
+            and all(
+                type(value) is float and value == first for value in approved_amounts
+            )
+        ):
+            baseline_mean, baseline_stdev = first, 0.0
+        else:
+            baseline_mean = mean(approved_amounts)
+            baseline_stdev = stdev(approved_amounts)
 
         if baseline_stdev > 0:
             zscore = (request.amount - baseline_mean) / baseline_stdev

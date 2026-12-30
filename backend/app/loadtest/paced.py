@@ -3,6 +3,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
+import gc
 import os
 from multiprocessing import get_context
 from threading import Barrier, BoundedSemaphore, Lock
@@ -332,6 +333,9 @@ def measure(
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if warm_connection is not None:
+            # Collect the prebuilt workload outside the measured interval.
+            if trace is not None and isolated:
+                gc.collect()
             # Hold each connection until every thread is up so LIFO pools
             # cannot keep handing out one connection. No application work.
             ready = Barrier(workers, timeout=10)

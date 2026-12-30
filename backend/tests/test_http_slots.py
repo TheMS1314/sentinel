@@ -91,3 +91,18 @@ def test_shared_trace_separates_ipc_delay_from_running_work():
     trace.release(slots, 3)
     assert trace.queued == 1 and trace.affected == {0, 3}
     assert not any(trace.states)
+
+
+def test_tcp_warmup_sends_no_payment_and_counts_only_actual_reuse(monkeypatch):
+    conn = MagicMock()
+    monkeypatch.setattr(http_connections, "HTTPConnection", lambda *a, **kw: conn)
+    client = http_connections.WorkerConnections()
+    with client.warm():
+        conn.connect.assert_called_once()
+        conn.request.assert_not_called()
+    client.post("/test", b"body", {})
+    assert client.reused == 0
+    client.post("/test", b"body", {})
+    assert client.reused == 1
+    client.close()
+    conn.close.assert_called_once()
