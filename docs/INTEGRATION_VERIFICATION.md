@@ -17,6 +17,18 @@ This may consume bounded model tokens and create one INR1 **Razorpay TEST order*
 | `recorded_future` | `RECORDED_FUTURE_API_TOKEN`, authorized `SENTINEL_PROBE_DOMAIN_ID` such as `idn:domain.example` | Licensed read passed entity/schema/source-age checks |
 | `riskrecon` | `RISKRECON_API_TOKEN`, authorized `SENTINEL_PROBE_RISKRECON_TOE` | Sandbox portfolio-member read passed schema/source-age checks |
 
-Supply credentials through the runtime secret manager, not CLI arguments or public files. Use a synthetic/approved probe domain or TOE; enrichment discloses the entity to the selected service. A local check during this task returned **blocked for all four targets**, with no live requests, because usable credentials/probe entities were absent. The connected GitHub interface cannot read secret values or secret metadata; repository secret availability has not been verified.
+Supply credentials through the runtime secret manager, not CLI arguments or public files. Use a synthetic/approved probe domain or TOE; enrichment discloses the entity to the selected service.
 
-`.github/workflows/integration-contracts.yml` provides a manually triggered workflow with redacted artifacts and named repository secrets/variables. GitHub requires a workflow-dispatch definition on the default branch before it appears for manual dispatch. Main remains unmerged, so this new workflow has not been dispatched; the CLI is usable on the hardening branch. This distinction is deliberate: green offline CI is not a verified commercial/model/payment integration.
+## Payment validation
+
+The GitHub Actions workflow in `.github/workflows/integration-contracts.yml` reads `RAZORPAY_TEST_KEY_ID` and `RAZORPAY_TEST_KEY_SECRET` from repository secrets. Dispatch it with only `targets=razorpay_test` for the bounded provider test. Read the redacted artifact even when the job fails. Missing inputs leave the probe blocked. Application startup or gateway creation with a partial credential pair fails closed. A test credential pair requires the SDK.
+
+Run the separate offline suite from the repository root with the backend development dependencies installed.
+
+```sh
+python -m pytest -q backend/tests/test_payment_transport.py backend/tests/test_finance.py
+```
+
+The transport suite uses the installed Razorpay SDK and synthetic credentials against a loopback HTTP fixture. It checks one POST per order, refuses redirects and exercises an ambiguous disconnect after the fixture accepts the order. Admin reconciliation fetches by reference, rejects mismatched amounts and cannot downgrade a captured payment. The test delivers a signed synthetic capture twice and imports a cumulative partial refund twice. It verifies the resulting ledger through the finance API.
+
+A passing loopback suite demonstrates local behavior only. The test fixture does not verify provider availability, actual TLS, live checkout, acquiring-bank capture, delivery by Razorpay or external settlement. Never retry an ambiguous creation automatically. Reconcile against the provider's sandbox first.

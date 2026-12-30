@@ -60,12 +60,18 @@ class RazorpayGateway:
         secret = os.environ.get("RAZORPAY_KEY_SECRET", "")
         if key and not key.startswith("rzp_test_"):
             raise RuntimeError("Only Razorpay TEST credentials are supported")
-        self.mock_mode = not (key and secret and razorpay)
+        if (key or secret) and not (key and secret and razorpay):
+            raise RuntimeError("Incomplete Razorpay TEST configuration or missing SDK")
+        self.mock_mode = not key
         if self.mock_mode and os.environ.get("SENTINEL_ENV") == "production":
             raise RuntimeError(
                 "Production-profile startup requires explicit Razorpay test credentials"
             )
-        self.client = None if self.mock_mode else razorpay.Client(auth=(key, secret))
+        self.client = (
+            None
+            if self.mock_mode
+            else razorpay.Client(auth=(key, secret), max_retries=1)
+        )
 
     def create_order(self, amount_inr, request_id, notes):
         cents = paise(amount_inr)
@@ -84,6 +90,7 @@ class RazorpayGateway:
                     "notes": dict(notes, sentinel_request_id=request_id),
                 },
                 timeout=(3.05, 10),
+                allow_redirects=False,
             )
             try:
                 validate_order(
@@ -121,7 +128,9 @@ class RazorpayGateway:
         if self.mock_mode:
             raise ValueError("Provider reconciliation requires test credentials")
         try:
-            order = self.client.order.fetch(order_id, timeout=(3.05, 10))
+            order = self.client.order.fetch(
+                order_id, timeout=(3.05, 10), allow_redirects=False
+            )
         finally:
             self.client.session.close()
         validate_order(

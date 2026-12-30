@@ -2,6 +2,19 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      arm64:
+        description: Use Ubuntu 24.04 ARM64 runners for this series
+        type: boolean
+        default: false
+      client_slots:
+        description: Maximum simultaneous client requests (original baseline is 8)
+        type: choice
+        options: ['8', '24']
+        default: '8'
+      repeat_pinned:
+        description: Run two independent trials with all five tuning options enabled
+        type: boolean
+        default: false
       pin_replicas:
         description: Pin backend replicas to logical CPUs 0 and 2
         type: boolean
@@ -26,7 +39,11 @@ permissions:
   contents: read
 jobs:
   http-pilot:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: ${{ fromJSON(inputs.repeat_pinned && '[1,2]' || '[1]') }}
+    runs-on: ${{ inputs.arm64 && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 50
     env:
       COMPOSE_PROJECT_NAME: sentinel-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -37,14 +54,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Record host architecture and trial in the job summary
+        run: |
+          echo "Trial ${{ matrix.trial }} on $(uname -m) with $(nproc) logical CPUs at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Enable separate CPU affinity for each backend
-        if: inputs.pin_replicas
+        if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
       - name: Warm the PostgreSQL pools
-        if: inputs.warm_pool
+        if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"
       - name: Enable buffered PostgreSQL profile
-        if: inputs.buffer_wal
+        if: inputs.repeat_pinned || inputs.buffer_wal
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
@@ -55,12 +75,13 @@ jobs:
           docker compose up -d --build
       - run: python scripts/http_pilot.py
         env:
-          SENTINEL_PILOT_PAIRED: ${{ inputs.paired_clock && '1' || '0' }}
-          SENTINEL_PILOT_KEEPALIVE: ${{ inputs.keepalive && '1' || '0' }}
+          SENTINEL_PILOT_CLIENT_SLOTS: ${{ inputs.client_slots }}
+          SENTINEL_PILOT_PAIRED: ${{ (inputs.repeat_pinned || inputs.paired_clock) && '1' || '0' }}
+          SENTINEL_PILOT_KEEPALIVE: ${{ (inputs.repeat_pinned || inputs.keepalive) && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: http-pilot
+          name: ${{ inputs.repeat_pinned && format('http-pilot-{0}', matrix.trial) || 'http-pilot' }}
           path: artifacts/http-pilot.json
           if-no-files-found: warn
       - run: docker compose down --volumes --remove-orphans

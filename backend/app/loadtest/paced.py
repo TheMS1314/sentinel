@@ -3,6 +3,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
+import gc
 import os
 from multiprocessing import get_context
 from threading import Barrier, BoundedSemaphore, Lock
@@ -58,6 +59,7 @@ class SlotTrace:
         self.affected = set()
         self.queued = 0
         self.events = 0
+        self.peak_reserved = self.above_eight = 0
         self.longest = self.run = 0
         self.last = None
         self.oldest_ms = []
@@ -84,6 +86,9 @@ class SlotTrace:
                 if self.states is not None:
                     self.states[index] = 1
                 self.held[index] = (now, False)
+                occupied = len(self.held)
+                self.peak_reserved = max(self.peak_reserved, occupied)
+                self.above_eight += int(occupied > 8)
                 return True
             self.events += 1
             self.run = self.run + 1 if self.last == index - 1 else 1
@@ -112,6 +117,8 @@ class SlotTrace:
     def summary(self):
         return dict(
             events=self.events,
+            peak_reserved=self.peak_reserved,
+            admissions_above_eight=self.above_eight,
             unique_requests=len(self.affected),
             queued_observations=self.queued,
             longest_run=self.longest,
@@ -171,6 +178,8 @@ class _Schedule:
                 self.trace.longest,
                 self.trace.queued,
                 self.trace.oldest_ms,
+                self.trace.peak_reserved,
+                self.trace.above_eight,
             )
             if self.trace and self.trace.states is not None
             else None,
@@ -332,6 +341,9 @@ def measure(
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if warm_connection is not None:
+            # Collect the prebuilt workload outside the measured interval.
+            if trace is not None and isolated:
+                gc.collect()
             # Hold each connection until every thread is up so LIFO pools
             # cannot keep handing out one connection. No application work.
             ready = Barrier(workers, timeout=10)
@@ -363,6 +375,8 @@ def measure(
                         trace.longest,
                         trace.queued,
                         trace.oldest_ms,
+                        trace.peak_reserved,
+                        trace.above_eight,
                     ) = snapshot
                 continue
             pending.append(pool.submit(invoke, i, value))

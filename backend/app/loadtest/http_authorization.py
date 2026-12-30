@@ -127,7 +127,15 @@ def run(
     timed_http=None,
     traces=None,
     isolated=False,
+    warm_connection=None,
+    client_slots=8,
 ):
+    if (
+        type(client_slots) is not int
+        or client_slots not in (8, 24)
+        or (profile != "pilot" and client_slots != 8)
+    ):
+        raise ValueError("Expected eight slots or the explicit 24-slot full pilot")
     stages = PROFILES[profile]
     if profile == "pilot":
         # Leave room for every arrival and recovery submission, even if
@@ -139,6 +147,7 @@ def run(
     keys = {}
     expected = {}
     report = {
+        "run_id": uuid.uuid4().hex,
         "profile": profile,
         "agents": len(agents),
         "gateway": "mock",
@@ -225,7 +234,13 @@ def run(
             )
 
         metrics = measure(
-            offer, rate=rate, seconds=seconds, workers=8, trace=trace, isolated=isolated
+            offer,
+            rate=rate,
+            seconds=seconds,
+            workers=client_slots,
+            trace=trace,
+            isolated=isolated,
+            warm_connection=warm_connection,
         )
         if trace:
             if trace.held or trace.events != metrics["dropped_saturated"]:

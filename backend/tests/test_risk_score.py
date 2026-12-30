@@ -155,3 +155,16 @@ def test_familiarity_stops_at_first_approved_normalized_match(position, monkeypa
     assert points["merchant_familiarity"] == (20 if position is None else 0)
     assert points["category_familiarity"] == 0
     assert key.call_count == 1 + (200 if position is None else position + 1)
+
+
+@pytest.mark.parametrize("last", [12.0, 12.000000000000002, 150.7])
+def test_recurring_amounts_preserve_statistics(last):
+    from statistics import mean, stdev
+    from app.core.behavioral_baseline import BehavioralBaseline
+
+    amounts = [12.0] * 199 + [last]
+    flag = BehavioralBaseline().evaluate(
+        make_approved_history(amounts), make_request(amount=12.0)
+    )
+    assert flag.baseline_mean == mean(amounts)
+    assert flag.baseline_stdev == stdev(amounts)

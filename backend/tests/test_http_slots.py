@@ -69,6 +69,7 @@ def test_spawned_clock_tracks_occupied_slots(monkeypatch):
     report = paced.measure(
         submit, rate=4, seconds=1, workers=1, isolated=True, trace=trace
     )
+    assert trace.summary()["peak_reserved"] == 1
     assert report["isolated_clock"] and calls == [0]
     assert report["dropped_saturated"] == trace.events == 3
     assert trace.longest == 3 and trace.affected == {0}
@@ -91,3 +92,32 @@ def test_shared_trace_separates_ipc_delay_from_running_work():
     trace.release(slots, 3)
     assert trace.queued == 1 and trace.affected == {0, 3}
     assert not any(trace.states)
+
+
+def test_tcp_warmup_sends_no_payment_and_counts_only_actual_reuse(monkeypatch):
+    conn = MagicMock()
+    monkeypatch.setattr(http_connections, "HTTPConnection", lambda *a, **kw: conn)
+    client = http_connections.WorkerConnections()
+    with client.warm():
+        conn.connect.assert_called_once()
+        conn.request.assert_not_called()
+    client.post("/test", b"body", {})
+    assert client.reused == 0
+    client.post("/test", b"body", {})
+    assert client.reused == 1
+    client.close()
+    conn.close.assert_called_once()
+
+
+def test_occupancy_counts_admissions_over_reference_limit():
+    slots = BoundedSemaphore(10)
+    trace = paced.SlotTrace()
+    trace.share(12)
+    for i in range(10):
+        assert trace.reserve(slots, i)
+    assert not trace.reserve(slots, 10)
+    trace.release(slots, 0)
+    assert trace.reserve(slots, 11)
+    assert trace.summary()["peak_reserved"] == 10
+    assert trace.summary()["admissions_above_eight"] == 3
+    assert trace.events == 1
