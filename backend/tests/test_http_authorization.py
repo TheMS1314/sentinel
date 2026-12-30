@@ -246,3 +246,35 @@ def test_pilot_requires_durable_database(disabled):
             database_profile(compose)
     else:
         assert database_profile(compose) == profile
+
+
+@pytest.mark.parametrize("local", [False, None, True])
+def test_scram_required_before_startup_and_during_socket_pilot(local):
+    from unittest.mock import Mock
+    import json
+    from app.ops.initialize import verify_local_scram
+    from app.loadtest.http_authorization import database_profile
+
+    db = Mock()
+    db.scalar.return_value = local
+    profile = dict(
+        socket_connections=20,
+        runtime_connections=20,
+        local_scram=local,
+        fsync="on",
+        synchronous_commit="on",
+        full_page_writes="on",
+    )
+
+    def compose(*args):
+        return json.dumps(profile).encode()
+
+    if local:
+        verify_local_scram(db)
+        assert database_profile(compose) == profile
+        profile["socket_connections"] = 19
+    else:
+        with pytest.raises(RuntimeError, match="SCRAM"):
+            verify_local_scram(db)
+    with pytest.raises(AssertionError, match="SCRAM"):
+        database_profile(compose)

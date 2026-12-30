@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import platform
 import time
 import uuid
 
@@ -148,6 +149,7 @@ def run(
     expected = {}
     report = {
         "run_id": uuid.uuid4().hex,
+        "architecture": platform.machine(),
         "profile": profile,
         "agents": len(agents),
         "gateway": "mock",
@@ -367,6 +369,11 @@ def database_profile(compose):
         SELECT json_build_object(
             'runtime_connections',(SELECT count(*) FROM pg_stat_activity
                 WHERE datname=current_database() AND usename='sentinel_runtime'),
+            'socket_connections',(SELECT count(*) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'
+                AND client_port=-1 AND client_addr IS NULL),
+            'local_scram',(SELECT bool_and(auth_method='scram-sha-256')
+                FROM pg_hba_file_rules WHERE type='local'),
             'latest_runtime_start',(SELECT max(backend_start) FROM pg_stat_activity
                 WHERE datname=current_database() AND usename='sentinel_runtime'),
             'shared_buffers',current_setting('shared_buffers'),
@@ -398,4 +405,11 @@ def database_profile(compose):
         profile[k] != "on" for k in ("fsync", "synchronous_commit", "full_page_writes")
     ):
         raise AssertionError("HTTP pilot requires synchronous PostgreSQL durability")
+    if profile.get("socket_connections") and (
+        profile["socket_connections"] != profile["runtime_connections"]
+        or profile["local_scram"] is not True
+    ):
+        raise AssertionError(
+            "HTTP pilot requires exclusive SCRAM-authenticated socket connections"
+        )
     return profile

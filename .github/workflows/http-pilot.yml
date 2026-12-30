@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      local_socket:
+        description: Connect API replicas over a shared PostgreSQL socket with SCRAM
+        type: boolean
+        default: false
       arm64:
         description: Use Ubuntu 24.04 ARM64 runners for this series
         type: boolean
@@ -60,6 +64,9 @@ jobs:
       - name: Enable separate CPU affinity for each backend
         if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
+      - name: Enable authenticated PostgreSQL socket
+        if: inputs.local_socket
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-socket.yml" >> "$GITHUB_ENV"
       - name: Warm the PostgreSQL pools
         if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"
