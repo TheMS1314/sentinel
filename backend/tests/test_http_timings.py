@@ -80,3 +80,17 @@ def test_reject_bad_samples_and_ambiguous_matches(fields):
         ],
     )
     assert result == {"burst": {"paired": 0, "responses": 6, "replicas": {}}}
+
+
+def test_phase_percentiles_filter_unknown_and_invalid_fields():
+    samples = [("burst", k, 14, "APPROVE") for k in "abc"]
+    lines = [
+        log("a", payment_ms={"claim": 3, "secret": 1, "gateway": False}),
+        log("b", payment_ms={"claim": 2, "gateway": 6, "dispatch": -1}),
+        log("c"),
+    ]
+    result = summarize_responses(samples, lines)["burst"]
+    assert result["paired"] == 3
+    assert result["replicas"]["backend1"]["APPROVE"]["payment_ms"] == {
+        "claim": {"count": 2, "p50_ms": 2, "p95_ms": 3, "p99_ms": 3}
+    }

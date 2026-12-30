@@ -266,6 +266,13 @@ _PROJECTED_RISK_HISTORY = (
 )
 
 
+_APPEND_TRANSACTION = (
+    insert(TransactionRecord.__table__)
+    .inline()
+    .values(created_at=func.clock_timestamp())
+)
+
+
 class AuditLogger:
     def __init__(self, db: Session):
         self.db = db
@@ -276,8 +283,10 @@ class AuditLogger:
         scenario_tag: str = "",
         actor_id: str = "internal",
         actor_version: int = 1,
-    ) -> TransactionRecord:
-        record = TransactionRecord(
+        *,
+        return_record: bool = True,
+    ) -> TransactionRecord | None:
+        values = dict(
             request_id=request.request_id,
             agent_id=request.agent_id,
             merchant_name=request.merchant_name,
@@ -292,8 +301,14 @@ class AuditLogger:
             scenario_tag=scenario_tag,
             submitted_by=actor_id,
             submitted_credential_version=actor_version,
-            created_at=write_time(self.db),
         )
+        if not return_record and self.db.bind.dialect.name == "postgresql":
+            # Keep pending writes visible. The authorization path needs neither
+            # a generated primary key nor an ORM object for this append.
+            self.db.flush()
+            self.db.execute(_APPEND_TRANSACTION, values)
+            return None
+        record = TransactionRecord(**values, created_at=write_time(self.db))
         self.db.add(record)
         self.db.flush()
         return record

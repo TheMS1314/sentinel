@@ -164,9 +164,10 @@ if pilot:
     destination.parent.mkdir(exist_ok=True)
 
     affinity = http_authorization.replica_affinity(compose)
+    database = {"before": http_authorization.database_profile(compose)}
 
     def checkpoint(data):
-        data = dict(data, replica_affinity=affinity)
+        data = dict(data, replica_affinity=affinity, database=database)
         tmp = destination.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n")
         tmp.replace(destination)
@@ -190,6 +191,7 @@ if pilot:
         result["response_timings"] = {"status": "logs_unavailable"}
     else:
         result["response_timings"] = summarize_responses(responses, lines.splitlines())
+    database["after"] = http_authorization.database_profile(compose)
     checkpoint(result)
     check("http_pilot", http_authorization.meets_target(result))
     sys.exit(0)

@@ -1,0 +1,4 @@
+# Optional PostgreSQL 16 HTTP pilot experiment. Preserve synchronous durability.
+services:
+  postgres:
+    command: [postgres, -c, shared_buffers=256MB, -c, wal_buffers=32MB, -c, wal_compression=lz4]

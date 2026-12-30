@@ -18,6 +18,8 @@ just "it works."
 """
 
 from __future__ import annotations
+from contextlib import nullcontext
+from app.core.payment_timing import capture
 import time
 import uuid
 import json
@@ -70,7 +72,16 @@ class StructuredLoggingMiddleware:
                     "instance_id": os.environ.get("SENTINEL_INSTANCE_ID", "unknown"),
                     "client_ip": request.client.host if request.client else None,
                 }
+                if timings:
+                    log_entry["payment_ms"] = {
+                        k: round(v / 1_000_000, 3) for k, v in timings.items()
+                    }
                 logger.info(json.dumps(log_entry))
             await send(message)
 
-        await self.app(scope, receive, send_logged)
+        profile = (
+            scope["path"] == "/transactions/evaluate"
+            and os.getenv("SENTINEL_PROFILE_PAYMENTS") == "1"
+        )
+        with capture() if profile else nullcontext() as timings:
+            await self.app(scope, receive, send_logged)

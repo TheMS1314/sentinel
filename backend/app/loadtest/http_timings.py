@@ -7,6 +7,21 @@ from math import isfinite
 from app.loadtest.paced import percentiles
 
 
+PHASES = (
+    "authorization",
+    "agent_lock",
+    "authorization_commit",
+    "dispatch",
+    "claim",
+    "guard_lock",
+    "claim_lock",
+    "claim_commit",
+    "gateway",
+    "record_result",
+    "result_commit",
+)
+
+
 def summarize_responses(responses, lines):
     """Report paired durations only for unambiguous, successful evaluations."""
     counts = Counter(trace for _, trace, _, _ in responses)
@@ -35,17 +50,23 @@ def summarize_responses(responses, lines):
             and 0 <= ms <= 1e9
             and isfinite(ms)
         ):
-            matched[trace] = (replica, ms)
+            matched[trace] = (replica, ms, row.get("payment_ms"))
 
     stages = {}
     groups = defaultdict(list)
+    phases = defaultdict(lambda: defaultdict(list))
     for stage, trace, elapsed, outcome in responses:
         summary = stages.setdefault(stage, dict(responses=0, paired=0, replicas={}))
         summary["responses"] += 1
         match = matched.get(trace)
         if not match or outcome not in ("APPROVE", "BLOCK"):
             continue
-        replica, server = match
+        replica, server, timers = match
+        if isinstance(timers, dict):
+            for name in PHASES:
+                value = timers.get(name)
+                if type(value) in (int, float) and 0 <= value <= server + 0.001:
+                    phases[stage, replica, outcome][name].append(value)
         summary["paired"] += 1
         groups[stage, replica, outcome].append((server, elapsed - server))
 
@@ -57,4 +78,9 @@ def summarize_responses(responses, lines):
             server_to_headers=percentiles(server),
             outside_server_timer=percentiles(remainder),
         )
+        if timers := phases.get((stage, replica, outcome)):
+            by_replica[outcome]["payment_ms"] = {
+                name: dict(count=len(values), **percentiles(values))
+                for name, values in timers.items()
+            }
     return stages

@@ -333,3 +333,39 @@ def run(
     if checkpoint:
         checkpoint(report)
     return report
+
+
+def database_profile(compose):
+    """Snapshot cluster counters outside traffic on the disposable pilot server."""
+    query = """
+        SELECT json_build_object(
+            'shared_buffers',current_setting('shared_buffers'),
+            'wal_buffers',current_setting('wal_buffers'),
+            'wal_compression',current_setting('wal_compression'),
+            'fsync',current_setting('fsync'),
+            'synchronous_commit',current_setting('synchronous_commit'),
+            'full_page_writes',current_setting('full_page_writes'),
+            'wal_bytes',wal_bytes,'wal_fpi',wal_fpi,
+            'wal_buffers_full',wal_buffers_full,'stats_reset',stats_reset
+        ) FROM pg_stat_wal
+    """
+    profile = json.loads(
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-XAt",
+            "-U",
+            "sentinel",
+            "-d",
+            "sentinel",
+            "-c",
+            query,
+        )
+    )
+    if any(
+        profile[k] != "on" for k in ("fsync", "synchronous_commit", "full_page_writes")
+    ):
+        raise AssertionError("HTTP pilot requires synchronous PostgreSQL durability")
+    return profile
