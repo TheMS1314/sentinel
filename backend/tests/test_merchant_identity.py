@@ -246,3 +246,30 @@ def test_production_input_requires_stable_registered_merchant_id(monkeypatch):
         stated_intent="buy",
     )
     assert valid.merchant_name == "unresolved"
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL row locks")
+def test_identity_readers_share_lock_but_exclude_mutations(db):
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    from app.core.merchant_identity import resolve
+
+    policy = make_policy(db)
+    mid = identity(db, policy).merchant_id
+    assert resolve(db, policy, request(policy, merchant_id=mid)) is None
+    with SessionLocal() as peer:
+        peer.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        assert resolve(peer, policy, request(policy, merchant_id=mid)) is None
+        with pytest.raises(OperationalError) as exc:
+            peer.query(MerchantIdentity).filter_by(merchant_id=mid).update(
+                {"active": False}
+            )
+        assert exc.value.orig.pgcode == "55P03"
+        peer.rollback()
+        db.rollback()
+        assert (
+            peer.query(MerchantIdentity)
+            .filter_by(merchant_id=mid)
+            .update({"active": False})
+            == 1
+        )

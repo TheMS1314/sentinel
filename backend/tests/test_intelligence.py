@@ -475,6 +475,13 @@ def test_dispatch_reads_transaction_once_and_skips_unlimited_window(db):
     assert not any(" from payments " in sql for sql in statements)
     assert any(" join payments " in sql for sql in statements)
     if engine.dialect.name == "postgresql":
+        context = next(
+            i for i, sql in enumerate(statements) if " join payments " in sql
+        )
+        assert "clock_timestamp()" in statements[context]
+        assert any("pg_advisory_xact_lock(" in sql for sql in statements[:context])
+        assert "select clock_timestamp()" not in statements
+    if engine.dialect.name == "postgresql":
         assert (
             sum(
                 "update payments " in sql and "update decisions " in sql
@@ -752,3 +759,30 @@ def test_authorization_reads_clock_with_locked_context(db):
         "transactions" in statements[clocks[0]] and "policies" in statements[clocks[0]]
     )
     assert any("pg_advisory_xact_lock" in sql for sql in statements[: clocks[0]])
+
+
+def test_dispatch_expiry_during_guard_never_calls_gateway(db, monkeypatch):
+    from app.core import orchestrator
+    from app.models.db import DecisionRecord
+
+    req, worker = pending(db, make_policy(db))
+
+    def expire(session, tx):
+        payment = session.get(PaymentRecord, req.request_id)
+        payment.dispatch_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.flush()
+
+    monkeypatch.setattr(orchestrator, "confirmed_dispatch_threat", expire)
+    assert SentinelOrchestrator.dispatch_payment(worker, req.request_id) == {
+        "status": "expired"
+    }
+    worker.gateway.create_order.assert_not_called()
+    assert db.get(DispatchClaim, req.request_id) is None
+    assert db.get(PaymentRecord, req.request_id).state == "expired"
+    assert (
+        db.query(DecisionRecord)
+        .filter_by(request_id=req.request_id)
+        .one()
+        .razorpay_status
+        == "expired"
+    )

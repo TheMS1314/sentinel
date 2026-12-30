@@ -18,7 +18,7 @@ def resolve(db, policy, request):
         db.query(MerchantIdentity)
         .filter_by(merchant_id=request.merchant_id, owner_id=policy.owner_human_id)
         .populate_existing()
-        .with_for_update()
+        .with_for_update(read=True)
         .first()
     )
     if row is None or not row.active:
@@ -40,7 +40,7 @@ def dispatch_binding(db, tx):
         db.query(MerchantIdentity)
         .filter_by(merchant_id=tx.merchant_id)
         .populate_existing()
-        .with_for_update()
+        .with_for_update(read=True)
         .first()
     )
     if (
