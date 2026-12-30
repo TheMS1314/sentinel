@@ -108,6 +108,12 @@ Choose distinct logical CPU IDs allowed inside the containers. The overlay uses 
 
 Affinity does not reserve cores. PostgreSQL, Redis, Nginx, the load driver and other host processes can still compete for them. Compare multiple runs on the same host with fresh volumes, identical arrival schedules and the same quota. The eight client slots and capacity thresholds apply in both modes.
 
+### Optional PostgreSQL buffer experiment
+
+Select `buffer_wal` in the manual workflow or append `:docker-compose.http-wal.yml` to `COMPOSE_FILE` before starting the disposable stack. The overlay uses 256 MiB of shared buffers, 32 MiB of WAL buffers and LZ4 compression of full-page images. Use a PostgreSQL build with LZ4 support and allow extra memory. This is a combined profile. Compare it to the default on similar hardware without changing CPU placement or load.
+
+The full pilot records server settings and cluster-wide `pg_stat_wal` counters under `database.before` and `database.after`. Compare counters only when `stats_reset` matches. The interval includes setup requests, recovery and background jobs. A rising `wal_buffers_full` counts writes triggered by full WAL buffers. It does not establish the cause of an HTTP drop. The pilot checks that the database session reports `fsync`, `synchronous_commit` and `full_page_writes` enabled before and after the run.
+
 ### Payment timing breakdown
 
 The disposable Compose CI overlay sets `SENTINEL_PROFILE_PAYMENTS=1`. Other deployments leave it off by default. The evaluation endpoint adds cumulative milliseconds to the existing structured access log, with no new request or payment attributes. The full HTTP report aggregates allowlisted entries in `response_timings → stage → replicas → replica → verdict → payment_ms`. Compare each phase's count to the paired response count. Missing phases are absent, never treated as zero.

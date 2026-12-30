@@ -223,3 +223,26 @@ def test_http_pilot_replica_affinity(first, second, pinned):
             "pinned": pinned,
             "allowed_cpus": {"backend1": first[1], "backend2": second[1]},
         }
+
+
+@pytest.mark.parametrize(
+    "disabled", [None, "fsync", "synchronous_commit", "full_page_writes"]
+)
+def test_pilot_requires_durable_database(disabled):
+    import json
+    from app.loadtest.http_authorization import database_profile
+
+    profile = dict(
+        fsync="on", synchronous_commit="on", full_page_writes="on", wal_buffers_full=23
+    )
+
+    def compose(*args):
+        assert "pg_stat_wal" in args[-1]
+        return json.dumps(profile).encode()
+
+    if disabled:
+        profile[disabled] = "off"
+        with pytest.raises(AssertionError, match="durability"):
+            database_profile(compose)
+    else:
+        assert database_profile(compose) == profile

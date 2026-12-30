@@ -6,6 +6,10 @@ on:
         description: Pin backend replicas to logical CPUs 0 and 2
         type: boolean
         default: false
+      buffer_wal:
+        description: Use larger PostgreSQL buffers and LZ4 full-page image compression
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -24,6 +28,9 @@ jobs:
       - name: Enable separate CPU affinity for each backend
         if: inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
+      - name: Enable buffered PostgreSQL profile
+        if: inputs.buffer_wal
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
           openssl req -x509 -newkey rsa:2048 -nodes -keyout artifacts/alert-certs/server.key -out artifacts/alert-certs/server.crt -days 1 -subj '/CN=alerts' -addext 'subjectAltName=DNS:alerts'
