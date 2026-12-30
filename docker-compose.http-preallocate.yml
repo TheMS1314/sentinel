@@ -1,0 +1,6 @@
+# Fresh pilot volumes only. Require local SCRAM even when using TCP clients.
+services:
+  postgres:
+    environment:
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --wal-segsize=512
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/setup_dev.py first}

@@ -259,3 +259,22 @@ The original eight-slot workload remains the default. At 100 arrivals per second
 Evaluate this separate series using `--slots 24`. The default gate rejects it. Each stage reports `saturation.peak_reserved` and `saturation.admissions_above_eight`. The latter counts successful reservations with nine or more slots occupied, including the new reservation. It does not predict how an eight-slot run would have behaved. Report both configurations and all misses separately.
 
 Keep the hosted architecture fixed throughout a declared series. `arm64` selects the public Ubuntu 24.04 ARM64 runner. The default is Ubuntu 24.04 x86-64. Each job summary records its architecture, logical CPU count, revision and trial number. Archive that provenance with the reports. Do not pool results from different runner architectures when assessing repeatability.
+
+### Eight-slot x86 socket trials
+
+For disposable, single-host Compose projects only, append `docker-compose.http-socket.yml` to the pinned, warm-pool, buffered WAL profile. Start with a new database volume for each trial. The PostgreSQL image initializes password-authenticated local connections. The initialization job rejects local rules other than SCRAM before the API starts. Only the two API replicas mount the socket directory as read-only clients. The normal deployment and the default pilot continue to use TCP.
+
+On GitHub choose `repeat_pinned=true`, `local_socket=true`, `client_slots=8` and `arm64=false`. On the shared x86 machine use the same eight slots with paired scheduling and keepalive. Preserve both JSON reports per host including misses. From the repository root run
+
+```sh
+PYTHONPATH=backend python -m app.loadtest.repeatability --socket --x86 \
+  --local local-a.json local-b.json --hosted hosted-1.json hosted-2.json
+```
+
+The verifier checks the driver architecture, eight-slot occupancy, and all twenty runtime connections at both snapshots. PostgreSQL identifies Unix socket clients by a null address and port −1. The snapshots cannot detect a short-lived connection between samples. No rate, deadline, slot, durability or recovery thresholds change. These results describe co-located services and do not characterize a remote database.
+
+For a separate Linux experiment, select `sync_writes` or append `docker-compose.http-sync.yml` last and use `--sync-writes` when comparing reports. PostgreSQL performs synchronous WAL writes with `open_datasync` instead of the usual separate `fdatasync`. WAL I/O timings are enabled. Inspect the write time as well as the sync time since the cost can shift between them. When the hosted runner exposes a separate ext4 or XFS mount at /mnt, this option places the disposable database there. Otherwise Docker's disk-backed volume remains in use. The job summary records the placement. Use only for disposable tests. No data is expected to survive runner destruction.
+
+The paired primary timer wakes 750 microseconds early and yields until the scheduled instant. Its backup still wakes one millisecond after the original due time. The original scheduled timestamp governs latency and the one-interval drop rule for both.
+
+For a fresh disposable database, select `preallocate_wal` or add `docker-compose.http-preallocate.yml` after the socket overlay. This asks initdb for 512 MiB WAL segments to avoid repeated segment creation during the pilot. Allow several GiB of extra disk space. Compare the WAL filenames before and after to see whether the workload remained in one segment. Use `--preallocate-wal` for the repeatability check. Keep large-segment trials separate from the standard 16 MiB series. Existing volumes retain their original segment size. Larger segments can increase disk use and delay archival, so this experiment does not change production defaults.

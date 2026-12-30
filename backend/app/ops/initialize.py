@@ -6,6 +6,22 @@ from app.core.env import load_env
 
 load_env()
 
+
+def verify_local_scram(db):
+    """Reject a reused trust-authenticated volume before starting socket clients."""
+    from sqlalchemy import text
+
+    if (
+        db.scalar(
+            text(
+                "SELECT bool_and(auth_method='scram-sha-256') FROM pg_hba_file_rules WHERE type='local'"
+            )
+        )
+        is not True
+    ):
+        raise RuntimeError("Socket pilot requires SCRAM on all local rules")
+
+
 if __name__ == "__main__":
     if os.environ.get("SENTINEL_MIGRATION_DATABASE_URL"):
         os.environ["SENTINEL_DATABASE_URL"] = os.environ.pop(
@@ -17,6 +33,9 @@ if __name__ == "__main__":
     from app.core.credential_admin import bootstrap
     from app.models.db import SessionLocal
 
+    if os.getenv("SENTINEL_VERIFY_LOCAL_SCRAM") == "1":
+        with SessionLocal() as db:
+            verify_local_scram(db)
     command.upgrade(
         Config(str(Path(__file__).resolve().parents[2] / "alembic.ini")), "head"
     )

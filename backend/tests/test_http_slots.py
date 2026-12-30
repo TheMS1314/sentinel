@@ -121,3 +121,15 @@ def test_occupancy_counts_admissions_over_reference_limit():
     assert trace.summary()["peak_reserved"] == 10
     assert trace.summary()["admissions_above_eight"] == 3
     assert trace.events == 1
+
+
+def test_paired_primary_yields_until_due_without_changing_deadline(monkeypatch):
+    ticks = iter([1.0, 1.9996, 1.9999, 2.0])
+    sleeps = []
+    monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(paced, "sleep", sleeps.append)
+    paced._yield_until(2.0)
+    assert sleeps == [pytest.approx(0.99925), 0, 0]
+    monkeypatch.setattr(paced, "perf_counter", lambda: 2.01)
+    paced._yield_until(2.0)
+    assert len(sleeps) == 3

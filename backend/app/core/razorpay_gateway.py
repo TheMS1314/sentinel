@@ -122,7 +122,9 @@ class RazorpayGateway:
         finally:
             self.client.session.close()
 
-    def reconcile(self, order_id, request_id, amount_paise, merchant_id=""):
+    def reconcile(
+        self, order_id, request_id, amount_paise, merchant_id="", *, expect_new=False
+    ):
         if not valid_reference(order_id):
             raise ValueError("Invalid provider order reference")
         if self.mock_mode:
@@ -136,6 +138,20 @@ class RazorpayGateway:
         validate_order(
             order, request_id, amount_paise, order_id=order_id, merchant_id=merchant_id
         )
+        # Runtime reconciliation also accepts attempted and paid orders.
+        # A new no-capture sandbox probe must still be pristine on fetch.
+        if expect_new and (
+            order["status"] != "created"
+            or any(
+                type(order.get(field)) is not int or order[field] != expected
+                for field, expected in (
+                    ("amount_due", amount_paise),
+                    ("amount_paid", 0),
+                    ("attempts", 0),
+                )
+            )
+        ):
+            raise ValueError("Expected a new unpaid test order with no attempts")
         return {
             "order_id": order_id,
             "status": "captured" if order.get("status") == "paid" else "created",

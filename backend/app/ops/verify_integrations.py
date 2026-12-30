@@ -103,9 +103,27 @@ def probe(target, execute=False):
             from app.core.razorpay_gateway import RazorpayGateway
 
             gateway = RazorpayGateway()
+            if gateway.mock_mode:
+                return dict(
+                    result,
+                    status="failed",
+                    reason="Mock gateway cannot verify Razorpay",
+                )
             rid = "contract_" + uuid.uuid4().hex
+            merchant = "sandbox_" + uuid.uuid4().hex
+            result.update(
+                amount_paise=100,
+                capture_tested=False,
+                webhook_tested=False,
+                phase="create",
+            )
             order = gateway.create_order(
-                1, rid, {"purpose": "synthetic-test-order-no-capture"}
+                1,
+                rid,
+                {
+                    "purpose": "synthetic-test-order-no-capture",
+                    "sentinel_merchant_id": merchant,
+                },
             )
             if order.get("status") != "created":
                 return dict(
@@ -113,7 +131,15 @@ def probe(target, execute=False):
                     status="failed",
                     reason="Test-order result is not known; inspect provider sandbox before retrying",
                 )
-            checked = gateway.reconcile(order["order_id"], rid, 100)
+            result.update(
+                phase="fetch",
+                order_reference_hash=hashlib.sha256(
+                    order["order_id"].encode()
+                ).hexdigest(),
+            )
+            checked = gateway.reconcile(
+                order["order_id"], rid, 100, merchant_id=merchant, expect_new=True
+            )
             if checked["status"] != "created":
                 return dict(
                     result, status="failed", reason="Unexpected test-order state"
@@ -122,12 +148,9 @@ def probe(target, execute=False):
                 result,
                 status="verified",
                 mode="test_order_only",
-                order_reference_hash=hashlib.sha256(
-                    order["order_id"].encode()
-                ).hexdigest(),
-                amount_paise=100,
-                capture_tested=False,
-                webhook_tested=False,
+                phase="complete",
+                merchant_binding_verified=True,
+                unpaid_verified=True,
             )
         from app.core.providers import fetch
 
@@ -162,7 +185,11 @@ def probe(target, execute=False):
         return dict(
             result,
             status="failed",
-            reason="Integration probe failed",
+            reason=(
+                "Inspect the test order in the sandbox before retrying"
+                if result.get("phase") in ("create", "fetch")
+                else "Integration probe failed"
+            ),
             failure_type=type(exc).__name__,
         )
 

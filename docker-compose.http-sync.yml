@@ -1,0 +1,5 @@
+# Linux pilot only. Use a fresh, disk-backed data volume. Keep synchronous
+# commit, full-page writes and fsync enabled. Record actual sync mode and I/O.
+services:
+  postgres:
+    command: [postgres, -c, shared_buffers=256MB, -c, wal_buffers=32MB, -c, wal_compression=lz4, -c, wal_sync_method=open_datasync, -c, track_wal_io_timing=on]

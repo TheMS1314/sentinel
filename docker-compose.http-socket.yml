@@ -1,0 +1,20 @@
+# Disposable, single-host pilot only. Require a fresh database volume.
+# Both the API clients and the in-container verification tools use SCRAM.
+services:
+  postgres:
+    environment:
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/setup_dev.py first}
+    volumes:
+      - pilot_socket:/var/run/postgresql
+  db-init:
+    environment:
+      SENTINEL_VERIFY_LOCAL_SCRAM: '1'
+  backend1: &socket_client
+    environment:
+      SENTINEL_DATABASE_URL: postgresql://sentinel_runtime:${SENTINEL_RUNTIME_DB_PASSWORD}@/sentinel?host=/var/run/postgresql
+    volumes:
+      - pilot_socket:/var/run/postgresql:ro
+  backend2: *socket_client
+volumes:
+  pilot_socket:

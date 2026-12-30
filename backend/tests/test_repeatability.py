@@ -97,3 +97,52 @@ def test_capacity_series_cannot_pass_as_eight_slot_baseline():
     assert evaluate(data[:2], data[2:], slots=24)["passed"]
     data[0]["stages"]["steady"]["saturation"]["peak_reserved"] = 7
     assert not evaluate(data[:2], data[2:], slots=24)["passed"]
+
+
+def test_socket_x86_gate_rejects_mixed_transport_architecture_and_extra_slots():
+    trials = [pilot() for _ in range(4)]
+    for r in trials:
+        r["architecture"] = "x86_64"
+        for db in r["database"].values():
+            db.update(socket_connections=20, local_scram=True)
+        for stage in r["stages"].values():
+            stage["saturation"].update(peak_reserved=8, admissions_above_eight=0)
+
+    def passed():
+        return evaluate(trials[:2], trials[2:], socket=True, x86=True)["passed"]
+
+    assert passed()
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    r = trials[-1]
+    r["architecture"] = "aarch64"
+    assert not passed()
+    r["architecture"] = "x86_64"
+    r["database"]["after"]["socket_connections"] = 19
+    assert not passed()
+    r["database"]["after"]["socket_connections"] = 20
+    r["stages"]["burst"]["saturation"]["peak_reserved"] = 9
+    assert not passed()
+
+
+def test_sync_write_profile_requires_evidence_from_both_snapshots():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for db in trial["database"].values():
+            db.update(wal_sync_method="open_datasync", track_wal_io_timing="on")
+    assert evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    trials[-1]["database"]["after"] = dict(
+        trials[-1]["database"]["after"], wal_sync_method="fdatasync"
+    )
+    assert not evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
+
+
+def test_large_wal_segments_must_match_across_hosts_and_snapshots():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for db in trial["database"].values():
+            db["wal_segment_size"] = "512MB"
+    assert evaluate(trials[:2], trials[2:], preallocate_wal=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    del trials[0]["database"]["before"]["wal_segment_size"]
+    assert not evaluate(trials[:2], trials[2:], preallocate_wal=True)["passed"]
