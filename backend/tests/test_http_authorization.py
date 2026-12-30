@@ -213,9 +213,7 @@ def test_http_pilot_replica_affinity(first, second, pinned):
     def compose(command, flag, replica, executable, option, probe):
         assert (command, flag, executable, option) == ("exec", "-T", "python", "-c")
         assert "sched_getaffinity(1)" in probe
-        return json.dumps(
-            [*{"backend1": first, "backend2": second}[replica], 2]
-        ).encode()
+        return json.dumps({"backend1": first, "backend2": second}[replica]).encode()
 
     if pinned is None:
         with pytest.raises(AssertionError):
@@ -223,7 +221,6 @@ def test_http_pilot_replica_affinity(first, second, pinned):
     else:
         assert replica_affinity(compose) == {
             "pinned": pinned,
-            "evaluation_limit": 2,
             "allowed_cpus": {"backend1": first[1], "backend2": second[1]},
         }
 

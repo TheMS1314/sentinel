@@ -97,13 +97,3 @@ def test_capacity_series_cannot_pass_as_eight_slot_baseline():
     assert evaluate(data[:2], data[2:], slots=24)["passed"]
     data[0]["stages"]["steady"]["saturation"]["peak_reserved"] = 7
     assert not evaluate(data[:2], data[2:], slots=24)["passed"]
-
-
-def test_cannot_mix_server_limit_settings():
-    data = [pilot() for _ in range(4)]
-    for trial in data:
-        trial["replica_affinity"]["evaluation_limit"] = 2
-    assert not evaluate(data[:2], data[2:])["passed"]
-    assert evaluate(data[:2], data[2:], evaluation_limit=2)["passed"]
-    data[-1]["replica_affinity"]["evaluation_limit"] = 0
-    assert not evaluate(data[:2], data[2:], evaluation_limit=2)["passed"]
