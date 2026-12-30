@@ -59,7 +59,24 @@ def provider(monkeypatch):
                     503,
                     {"error": {"code": "SERVER_ERROR", "description": "unavailable"}},
                 )
-            self.respond(200, state.order)
+            response = dict(state.order)
+            if self.command == "GET" and "purpose" in response["notes"]:
+                response.update(
+                    amount_due=response["amount"], amount_paid=0, attempts=0
+                )
+                if state.mode == "merchant":
+                    response["notes"] = dict(
+                        response["notes"], sentinel_merchant_id="wrong"
+                    )
+                response.update(
+                    {
+                        "attempt": {"status": "attempted", "attempts": 1},
+                        "paid": {"amount_paid": 1},
+                        "due": {"amount_due": 99},
+                        "bad_type": {"attempts": False},
+                    }.get(state.mode, {})
+                )
+            self.respond(200, response)
 
         do_POST = do_GET = handle_order
 
@@ -157,3 +174,23 @@ def test_partial_provider_configuration_never_falls_back_to_mock(monkeypatch, fi
     monkeypatch.setenv(field, "rzp_test_synthetic")
     with pytest.raises(RuntimeError, match="Incomplete"):
         RazorpayGateway()
+
+
+@pytest.mark.parametrize(
+    "mode", ["clean", "attempt", "paid", "due", "merchant", "bad_type", "disconnect"]
+)
+def test_sandbox_probe_binds_one_pristine_order_on_fetch(provider, mode):
+    from app.ops.verify_integrations import probe
+
+    provider.mode = mode
+    result = probe("razorpay_test", True)
+    assert result["status"] == ("verified" if mode == "clean" else "failed")
+    assert provider.calls == [("POST", "/v1/orders")] + (
+        [] if mode == "disconnect" else [("GET", "/v1/orders/" + provider.oid)]
+    )
+    assert provider.oid not in str(result) and "synthetic-fixture" not in str(result)
+    assert provider.order["notes"]["sentinel_merchant_id"] not in str(result)
+    assert result["phase"] == (
+        "complete" if mode == "clean" else "create" if mode == "disconnect" else "fetch"
+    )
+    assert not result["capture_tested"] and not result["webhook_tested"]
