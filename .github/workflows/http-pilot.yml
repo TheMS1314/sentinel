@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      preallocate_wal:
+        description: Initialize the disposable database with 512 MiB WAL segments
+        type: boolean
+        default: false
       sync_writes:
         description: Use synchronous WAL writes on disk and prefer a separate runner data disk
         type: boolean
@@ -71,6 +75,9 @@ jobs:
       - name: Enable authenticated PostgreSQL socket
         if: inputs.local_socket
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-socket.yml" >> "$GITHUB_ENV"
+      - name: Preallocate a large initial WAL segment
+        if: inputs.preallocate_wal
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-preallocate.yml" >> "$GITHUB_ENV"
       - name: Warm the PostgreSQL pools
         if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"

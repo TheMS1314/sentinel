@@ -8,7 +8,9 @@ from uuid import UUID
 from app.loadtest.http_authorization import PROFILES, meets_target
 
 
-def inspect_trial(data, *, slots=8, socket=False, x86=False, sync_writes=False):
+def inspect_trial(
+    data, *, slots=8, socket=False, x86=False, sync_writes=False, preallocate_wal=False
+):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
 
@@ -48,6 +50,11 @@ def inspect_trial(data, *, slots=8, socket=False, x86=False, sync_writes=False):
             check(
                 method == ("open_datasync" if sync_writes else "fdatasync"),
                 point + " WAL sync method",
+            )
+            check(
+                db.get("wal_segment_size", "16MB")
+                == ("512MB" if preallocate_wal else "16MB"),
+                point + " WAL segment size",
             )
             if sync_writes:
                 check(db.get("track_wal_io_timing") == "on", point + " WAL I/O timing")
@@ -120,7 +127,16 @@ def inspect_trial(data, *, slots=8, socket=False, x86=False, sync_writes=False):
     return errors
 
 
-def evaluate(local, hosted, *, slots=8, socket=False, x86=False, sync_writes=False):
+def evaluate(
+    local,
+    hosted,
+    *,
+    slots=8,
+    socket=False,
+    x86=False,
+    sync_writes=False,
+    preallocate_wal=False,
+):
     if slots not in (8, 24):
         raise ValueError("Unsupported slot limit")
     seen = set()
@@ -128,7 +144,12 @@ def evaluate(local, hosted, *, slots=8, socket=False, x86=False, sync_writes=Fal
     for host, trials in (("local", local), ("hosted", hosted)):
         for data in trials:
             errors = inspect_trial(
-                data, slots=slots, socket=socket, x86=x86, sync_writes=sync_writes
+                data,
+                slots=slots,
+                socket=socket,
+                x86=x86,
+                sync_writes=sync_writes,
+                preallocate_wal=preallocate_wal,
             )
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
@@ -142,6 +163,7 @@ def evaluate(local, hosted, *, slots=8, socket=False, x86=False, sync_writes=Fal
         transport="socket" if socket else "tcp",
         require_x86=x86,
         sync_writes=sync_writes,
+        preallocate_wal=preallocate_wal,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -150,6 +172,7 @@ def evaluate(local, hosted, *, slots=8, socket=False, x86=False, sync_writes=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preallocate-wal", action="store_true")
     parser.add_argument("--sync-writes", action="store_true")
     parser.add_argument("--socket", action="store_true")
     parser.add_argument("--x86", action="store_true")
@@ -167,6 +190,7 @@ def main():
             socket=args.socket,
             x86=args.x86,
             sync_writes=args.sync_writes,
+            preallocate_wal=args.preallocate_wal,
         )
     except (OSError, ValueError):
         parser.error("Could not read a pilot JSON report")

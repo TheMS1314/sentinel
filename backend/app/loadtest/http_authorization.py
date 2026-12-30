@@ -382,6 +382,8 @@ def database_profile(compose):
             'fsync',current_setting('fsync'),
             'synchronous_commit',current_setting('synchronous_commit'),
             'full_page_writes',current_setting('full_page_writes'),
+            'wal_segment_size',current_setting('wal_segment_size'),
+            'wal_file',pg_walfile_name(pg_current_wal_insert_lsn()),
             'wal_sync_method',current_setting('wal_sync_method'),
             'track_wal_io_timing',current_setting('track_wal_io_timing'),
             'wal_write',wal_write,'wal_sync',wal_sync,

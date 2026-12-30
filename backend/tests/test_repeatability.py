@@ -135,3 +135,14 @@ def test_sync_write_profile_requires_evidence_from_both_snapshots():
         trials[-1]["database"]["after"], wal_sync_method="fdatasync"
     )
     assert not evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
+
+
+def test_large_wal_segments_must_match_across_hosts_and_snapshots():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for db in trial["database"].values():
+            db["wal_segment_size"] = "512MB"
+    assert evaluate(trials[:2], trials[2:], preallocate_wal=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    del trials[0]["database"]["before"]["wal_segment_size"]
+    assert not evaluate(trials[:2], trials[2:], preallocate_wal=True)["passed"]
