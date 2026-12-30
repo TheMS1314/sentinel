@@ -246,6 +246,8 @@ async def provider_refresh_loop(stop):
 @asynccontextmanager
 async def lifespan(app):
     from app.core.env import validate_environment
+    from app.models.db import engine
+    from app.core.settings import warm_database_pool
 
     validate_environment(serving=True)
     deployment_dispatch_paused()  # Reject invalid restore controls before workers start.
@@ -254,8 +256,6 @@ async def lifespan(app):
     from app.core.razorpay_gateway import RazorpayGateway
 
     if os.environ.get("SENTINEL_ENV") == "production":
-        from app.models.db import engine
-
         if engine.dialect.name != "postgresql":
             raise RuntimeError("Production profile requires PostgreSQL")
         if LLMClient().mock_mode:
@@ -339,6 +339,7 @@ async def lifespan(app):
         raise RuntimeError(
             "Production requires a configured operational alert destination"
         )
+    await asyncio.to_thread(warm_database_pool, engine)
     await eval_queue.start()
     stop = asyncio.Event()
     task = asyncio.create_task(recover_outbox(stop))
@@ -890,30 +891,31 @@ def transactions_summary(
 @secured.post("/transactions/evaluate")
 def evaluate_transaction(
     body: TransactionIn,
-    db: Session = Depends(get_session),
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "agent")
-    current = active_policy(db, body.agent_id)
-    if current is None:
-        require_agent(principal, body.agent_id, db)
-        raise HTTPException(404, "No active policy for this agent")
-    if not principal.permits_policy(current):
-        raise HTTPException(403, "Agent outside credential scope")
-    policy = AgentPolicy.from_dict(current.policy_json)
-    # The orchestrator compares replays under the agent lock, ignoring
-    # server-owned timestamps and goals for authenticated requests.
-    request = body.domain(policy)
-    return (
-        SentinelOrchestrator(db)
-        .evaluate_transaction(
-            policy,
-            request,
-            actor_id=principal.subject,
-            actor_version=principal.credential_version,
+    # Keep session setup, evaluation and cleanup in one sync worker.
+    with SessionLocal() as db:
+        current = active_policy(db, body.agent_id)
+        if current is None:
+            require_agent(principal, body.agent_id, db)
+            raise HTTPException(404, "No active policy for this agent")
+        if not principal.permits_policy(current):
+            raise HTTPException(403, "Agent outside credential scope")
+        policy = AgentPolicy.from_dict(current.policy_json)
+        # The orchestrator compares replays under the agent lock, ignoring
+        # server-owned timestamps and goals for authenticated requests.
+        request = body.domain(policy)
+        return (
+            SentinelOrchestrator(db)
+            .evaluate_transaction(
+                policy,
+                request,
+                actor_id=principal.subject,
+                actor_version=principal.credential_version,
+            )
+            .__dict__
         )
-        .__dict__
-    )
 
 
 @secured.get("/holds/{request_id}/history")

@@ -6,12 +6,20 @@ on:
         description: Pin backend replicas to logical CPUs 0 and 2
         type: boolean
         default: false
+      warm_pool:
+        description: Warm ten connections per replica and disable age-based recycling
+        type: boolean
+        default: false
       buffer_wal:
         description: Use larger PostgreSQL buffers and LZ4 full-page image compression
         type: boolean
         default: false
       keepalive:
         description: Reuse one HTTP connection per timed worker without retries
+        type: boolean
+        default: false
+      paired_clock:
+        description: Use an isolated scheduler with a backup timer on a separate CPU
         type: boolean
         default: false
 permissions:
@@ -32,6 +40,9 @@ jobs:
       - name: Enable separate CPU affinity for each backend
         if: inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
+      - name: Warm the PostgreSQL pools
+        if: inputs.warm_pool
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"
       - name: Enable buffered PostgreSQL profile
         if: inputs.buffer_wal
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
@@ -42,8 +53,9 @@ jobs:
           echo 'SENTINEL_RATE_LIMIT_REQUESTS=5000' >> backend/.env
           docker compose config --quiet
           docker compose up -d --build
-      - run: python scripts/container_acceptance.py --http-pilot
+      - run: python scripts/http_pilot.py
         env:
+          SENTINEL_PILOT_PAIRED: ${{ inputs.paired_clock && '1' || '0' }}
           SENTINEL_PILOT_KEEPALIVE: ${{ inputs.keepalive && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()

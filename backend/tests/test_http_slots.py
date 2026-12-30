@@ -47,3 +47,47 @@ def test_connection_reuse_and_no_payment_retry(monkeypatch):
         client.post("/test", b"body", {})
     assert connection.request.call_count == 3
     connection.close.assert_called_once()
+
+
+def test_spawned_clock_tracks_occupied_slots(monkeypatch):
+    import os
+    from time import sleep
+
+    cores = sorted(getattr(os, "sched_getaffinity", lambda _: set())(0))
+    if len(cores) < 2:
+        pytest.skip("Two Linux CPUs required")
+    monkeypatch.setenv("SENTINEL_LOAD_CLOCK_CPU", str(cores[0]))
+    monkeypatch.setenv("SENTINEL_LOAD_BACKUP_CPU", str(cores[1]))
+    trace = paced.SlotTrace()
+    calls = []
+
+    def submit(index):
+        calls.append(index)
+        sleep(1.1)
+        return "APPROVE"
+
+    report = paced.measure(
+        submit, rate=4, seconds=1, workers=1, isolated=True, trace=trace
+    )
+    assert report["isolated_clock"] and calls == [0]
+    assert report["dropped_saturated"] == trace.events == 3
+    assert trace.longest == 3 and trace.affected == {0}
+    assert not any(trace.states)
+    assert not report["meets_target"]
+
+
+def test_shared_trace_separates_ipc_delay_from_running_work():
+    trace = paced.SlotTrace()
+    trace.share(5)
+    slots = BoundedSemaphore(1)
+    assert trace.reserve(slots, 0)
+    assert not trace.reserve(slots, 1)
+    trace.begin(0)
+    assert not trace.reserve(slots, 2)
+    trace.release(slots, 0)
+    assert trace.reserve(slots, 3)
+    trace.begin(3)
+    assert not trace.reserve(slots, 4)
+    trace.release(slots, 3)
+    assert trace.queued == 1 and trace.affected == {0, 3}
+    assert not any(trace.states)

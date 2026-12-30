@@ -723,3 +723,32 @@ def test_profile_preserves_claim_and_commit_boundaries(db):
         tx.stated_intent == req.stated_intent
         and tx.raw_agent_goal == req.raw_agent_goal
     )
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL clock")
+def test_authorization_reads_clock_with_locked_context(db):
+    from sqlalchemy import event
+    from app.core.orchestrator import _authorization_context
+    from app.core.locking import agent_transaction
+
+    policy = make_policy(db)
+    purchase = request(policy, requested_at_iso="2000-01-01T00:00:00+00:00")
+    statements = []
+
+    def record(conn, cursor, sql, *args):
+        statements.append(sql.lower())
+
+    event.listen(db.bind, "before_cursor_execute", record)
+    try:
+        with agent_transaction(db, policy.agent_id):
+            current, prior, stamp = _authorization_context(db, purchase, timed=True)
+            assert current.agent_id == policy.agent_id and prior is None
+            assert stamp.tzinfo and stamp.year > 2000
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record)
+    clocks = [i for i, sql in enumerate(statements) if "clock_timestamp()" in sql]
+    assert len(clocks) == 1
+    assert (
+        "transactions" in statements[clocks[0]] and "policies" in statements[clocks[0]]
+    )
+    assert any("pg_advisory_xact_lock" in sql for sql in statements[: clocks[0]])

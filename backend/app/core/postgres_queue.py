@@ -39,9 +39,16 @@ class PostgresEvaluationQueue:
         self._workers = []
         self._stopping = False
         self._maintenance = None
+        self._wake = asyncio.Event()
+        self._poll = asyncio.Lock()
+        self._idle = False
 
     async def start(self):
         self._stopping = False
+        # A restarted queue may be running on a new event loop.
+        self._poll = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._idle = False
         self._workers = [
             asyncio.create_task(self._worker_loop()) for _ in range(self._num_workers)
         ]
@@ -49,6 +56,7 @@ class PostgresEvaluationQueue:
 
     async def stop(self):
         self._stopping = True
+        self._wake.set()
         if self._maintenance:
             self._maintenance.cancel()
             await asyncio.gather(self._maintenance, return_exceptions=True)
@@ -102,7 +110,10 @@ class PostgresEvaluationQueue:
             db.close()
 
     async def enqueue_batch(self, payloads, batch_id=None):
-        return await asyncio.to_thread(self._enqueue, payloads, batch_id)
+        ids = await asyncio.to_thread(self._enqueue, payloads, batch_id)
+        # Wake only after durable admission. Remote replicas still poll.
+        self._wake.set()
+        return ids
 
     async def enqueue(self, payload, batch_id=None):
         return (await self.enqueue_batch([payload], batch_id))[0]
@@ -309,12 +320,33 @@ class PostgresEvaluationQueue:
             if not await asyncio.to_thread(self._renew, jid, token):
                 return
 
+    async def _next_claim(self):
+        # Coalesce idle polling per replica. Once a probe finds work, the
+        # other workers immediately resume independent SKIP LOCKED claims.
+        if self._idle:
+            async with self._poll:
+                if self._stopping:
+                    return None
+                if self._idle:
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=0.25)
+                    except TimeoutError:
+                        pass
+                    self._wake.clear()
+                    if self._stopping:
+                        return None
+                    claimed = await asyncio.to_thread(self._claim)
+                    self._idle = claimed is None
+                    return claimed
+        claimed = await asyncio.to_thread(self._claim)
+        self._idle = claimed is None
+        return claimed
+
     async def _worker_loop(self):
         while not self._stopping:
             try:
-                claimed = await asyncio.to_thread(self._claim)
+                claimed = await self._next_claim()
                 if claimed is None:
-                    await asyncio.sleep(0.25)
                     continue
                 jid, token, payload = claimed
                 heartbeat = asyncio.create_task(self._heartbeat(jid, token))

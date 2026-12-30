@@ -4,7 +4,7 @@ from dataclasses import asdict, fields, dataclass
 from datetime import datetime, timezone, timedelta
 from functools import cached_property
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import bindparam, func, insert, select, update, text
+from sqlalchemy import bindparam, func, insert, select, update
 from app.models.policy import AgentPolicy, TransactionRequest, Decision
 from app.models.db import (
     DecisionRecord,
@@ -114,9 +114,12 @@ _AUTHORIZATION_CONTEXT = (
 )
 
 
-def _authorization_context(db, request):
+_TIMED_AUTHORIZATION = _AUTHORIZATION_CONTEXT.add_columns(func.clock_timestamp())
+
+
+def _authorization_context(db, request, *, timed=False):
     return db.execute(
-        _AUTHORIZATION_CONTEXT,
+        _TIMED_AUTHORIZATION if timed else _AUTHORIZATION_CONTEXT,
         {"agent": request.agent_id, "replay_id": request.request_id},
     ).one()
 
@@ -294,7 +297,15 @@ class SentinelOrchestrator:
                     raise ConflictError(
                         "Job command expired before authorization; inspect durable request state"
                     )
-            current, existing = _authorization_context(self.db, request)
+            # This statement starts only AFTER the agent lock and authority
+            # check. Keep its fresh snapshot and trusted time in one round trip.
+            now = None
+            if self.db.bind.dialect.name == "postgresql":
+                current, existing, now = _authorization_context(
+                    self.db, request, timed=True
+                )
+            else:
+                current, existing = _authorization_context(self.db, request)
             if current:
                 if principal is not None and not principal.permits_policy(current):
                     raise ConflictError(
@@ -339,11 +350,8 @@ class SentinelOrchestrator:
                 if actor_id != "internal" or org is not None:
                     # Use the processing clock AFTER the agent lock. Queue order and
                     # clock skew cannot hide an already reserved concurrent purchase.
-                    now = (
-                        self.db.execute(text("SELECT clock_timestamp()")).scalar_one()
-                        if self.db.bind.dialect.name == "postgresql"
-                        else datetime.now(timezone.utc)
-                    )
+                    if now is None:
+                        now = datetime.now(timezone.utc)
                     request.requested_at_iso, request.requested_at_hour = (
                         now.isoformat(),
                         now.hour,

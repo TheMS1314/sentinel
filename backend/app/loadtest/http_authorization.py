@@ -126,6 +126,7 @@ def run(
     checkpoint=None,
     timed_http=None,
     traces=None,
+    isolated=False,
 ):
     stages = PROFILES[profile]
     if profile == "pilot":
@@ -223,7 +224,9 @@ def run(
                 bodies[index], timed_http(label, index) if timed_http else http
             )
 
-        metrics = measure(offer, rate=rate, seconds=seconds, workers=8, trace=trace)
+        metrics = measure(
+            offer, rate=rate, seconds=seconds, workers=8, trace=trace, isolated=isolated
+        )
         if trace:
             if trace.held or trace.events != metrics["dropped_saturated"]:
                 raise AssertionError("Slot trace disagrees with admission counts")
@@ -347,6 +350,10 @@ def database_profile(compose):
     """Snapshot cluster counters outside traffic on the disposable pilot server."""
     query = """
         SELECT json_build_object(
+            'runtime_connections',(SELECT count(*) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'),
+            'latest_runtime_start',(SELECT max(backend_start) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'),
             'shared_buffers',current_setting('shared_buffers'),
             'wal_buffers',current_setting('wal_buffers'),
             'wal_compression',current_setting('wal_compression'),

@@ -95,7 +95,15 @@ The driver writes `artifacts/http-pilot.json` at the start, after each stage and
 
 Both stages require zero drops, zero failures and scheduled p95 below 250 ms. The same Redis, outbox and replay drills add eight unique approvals outside the timed stages. Full success requires 42,008 reconciled requests and 33,608 mock orders. An internal PostgreSQL pilot result cannot establish HTTP capacity. This test uses local mock payments and excludes live network and settlement costs.
 
-#### Inspecting full driver slots
+#### Isolated HTTP arrival clock
+
+Select `paired_clock` in the workflow. Locally, replace the driver command with `SENTINEL_PILOT_PAIRED=1 python3 scripts/http_pilot.py`. The spawn-safe launcher requires at least two allowed Linux CPUs. It selects two distinct CPUs, preferring the highest IDs outside 0 and 2. The final report lists them in `clock_cpus`. Combine with `SENTINEL_PILOT_KEEPALIVE=1` and the optional replica affinity overlay to evaluate transport and placement together.
+
+A dedicated process runs two timer threads. The backup wakes 1 ms after the scheduled time. A single ordered claim admits or drops each arrival exactly once. The deadline stays one tick after its original due time. The same eight slots cover pipe delivery, executor queueing and HTTP work. Shared state distinguishes reserved slots waiting to start from running workers. A delayed parent can still saturate the pilot even when the clock is on time. Check start lag, saturation and scheduled response latency alongside `max_clock_lag_ms` and `backup_claims`. Normal CI and the default manual pilot retain the in-process clock.
+
+The synchronous evaluation endpoint opens and closes its session in its worker. PostgreSQL reads the trusted timestamp alongside policy and replay state after acquiring the agent lock. Empty SQL job queues share one 250 ms poll per replica. Committed local enqueues wake that poll early. Other replicas and expired leases remain discoverable through polling, and active jobs still use independent leased claims.
+
+### Inspecting full driver slots
 
 The full HTTP pilot records the requests holding the eight client slots when a new arrival cannot reserve one. A late wakeup counts as late even if every slot is occupied. The admission rule, schedule and target stay the same.
 
@@ -214,3 +222,9 @@ The operations monitor and review dashboard count decisions where the original v
 4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes the partial index, the projection and its maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
 
 For a controlled comparison, use fresh databases, the same eight driver workers, pinned replica placement and identical payment mocks. Compare scheduled p95, late and saturated drops, failed responses and recovery separately. PostgreSQL operators can inspect execution plans with `EXPLAIN (ANALYZE, BUFFERS)` on a disposable clone. Measure the new trigger's payment write cost alongside read savings. A faster lookup alone cannot establish a zero-drop HTTP result.
+
+### PostgreSQL pool warmup
+
+Select `warm_pool` or append `docker-compose.http-pool.yml` to the pilot Compose files. This profile reserves ten connections per replica during startup and probes each with `SELECT 1`. It sets `SENTINEL_DB_WARM_CONNECTIONS=10` (default 0, bounded by the configured pool size) and `SENTINEL_DB_RECYCLE_SECONDS=0` (default 300, zero disables age-based recycling). Checkout health checks remain enabled. An unavailable connection can still require replacement. Budget for all replica pools, overflow, migrations, and administrative connections before enabling this profile.
+
+Compare `database.before` and `database.after` for the runtime role's session count and newest session start time. A newer start indicates at least one new session still present at sampling time. These snapshots cannot count short-lived reconnects or establish that a particular request waited on a connection.
