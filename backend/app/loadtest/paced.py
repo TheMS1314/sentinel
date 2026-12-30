@@ -48,10 +48,58 @@ def summarize(samples, offered, seconds, elapsed):
     )
 
 
+class SlotTrace:
+    """Observe the same nonblocking semaphore under a lock shared with releases."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.held = {}
+        self.affected = set()
+        self.queued = 0
+        self.events = 0
+        self.longest = self.run = 0
+        self.last = None
+        self.oldest_ms = []
+
+    def reserve(self, slots, index):
+        with self.lock:
+            now = perf_counter()
+            if slots.acquire(False):
+                self.held[index] = (now, False)
+                return True
+            self.events += 1
+            self.run = self.run + 1 if self.last == index - 1 else 1
+            self.longest = max(self.longest, self.run)
+            self.last = index
+            self.affected.update(self.held)
+            self.queued += sum(not running for _, running in self.held.values())
+            self.oldest_ms.append(1000 * (now - min(t for t, _ in self.held.values())))
+            return False
+
+    def begin(self, index):
+        with self.lock:
+            self.held[index] = (self.held[index][0], True)
+
+    def release(self, slots, index):
+        with self.lock:
+            del self.held[index]
+            slots.release()
+
+    def summary(self):
+        return dict(
+            events=self.events,
+            unique_requests=len(self.affected),
+            queued_observations=self.queued,
+            longest_run=self.longest,
+            oldest_slot_age=percentiles(self.oldest_ms),
+        )
+
+
 class _Schedule:
     """One ordered stream. Only the first wakeup for a tick can reserve a slot."""
 
-    def __init__(self, rate, seconds, slots, stop_on_drop):
+    def __init__(self, rate, seconds, slots, stop_on_drop, trace=None):
+        self.trace = trace
         self.rate = rate
         self.count = rate * seconds
         self.slots = slots
@@ -71,7 +119,11 @@ class _Schedule:
         self.backup_claims += int(secondary)
         if lag >= 1 / self.rate:
             self.late += 1
-        elif not self.slots.acquire(False):
+        elif not (
+            self.trace.reserve(self.slots, i)
+            if self.trace
+            else self.slots.acquire(False)
+        ):
             self.saturated += 1
         else:
             return i, due
@@ -196,6 +248,7 @@ def measure(
     stop_on_drop=False,
     isolated=False,
     warm_connection=None,
+    trace=None,
 ):
     """The caller supplies an isolated operation. No retries or unbounded backlog."""
     if (
@@ -206,6 +259,8 @@ def measure(
         or rate * seconds > 36000
     ):
         raise ValueError("Invalid load profile")
+    if trace is not None and isolated:
+        raise ValueError("Slot tracing requires an in-process clock")
     slots = (
         get_context("spawn").BoundedSemaphore(workers)
         if isolated
@@ -217,6 +272,8 @@ def measure(
 
     def invoke(i, due):
         try:
+            if trace:
+                trace.begin(i)
             started = perf_counter()
             try:
                 outcome = submit(i)
@@ -235,7 +292,10 @@ def measure(
             end = perf_counter()
             return outcome, (end - due) * 1000, (end - started) * 1000
         finally:
-            slots.release()
+            if trace:
+                trace.release(slots, i)
+            else:
+                slots.release()
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if warm_connection is not None:
@@ -255,7 +315,10 @@ def measure(
             for task in warmups:
                 task.result()
         clock = _isolated_clock if isolated else _clock
-        for i, value in clock(rate, seconds, slots, stop_on_drop):
+        args = (rate, seconds, slots, stop_on_drop)
+        if trace:
+            args += (trace,)
+        for i, value in clock(*args):
             if i is None:
                 start, late, saturated, first_drop, backup_claims, max_lag = value
                 continue

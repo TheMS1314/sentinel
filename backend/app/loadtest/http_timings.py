@@ -22,7 +22,7 @@ PHASES = (
 )
 
 
-def summarize_responses(responses, lines):
+def summarize_responses(responses, lines, *, affected=None):
     """Report paired durations only for unambiguous, successful evaluations."""
     counts = Counter(trace for _, trace, _, _ in responses)
     matched = {}
@@ -52,6 +52,17 @@ def summarize_responses(responses, lines):
         ):
             matched[trace] = (replica, ms, row.get("payment_ms"))
 
+    stages = _aggregate(responses, matched)
+    if affected is not None:
+        subset = _aggregate(affected, matched)
+        for label, stage in stages.items():
+            stage["during_saturation"] = subset.get(
+                label, dict(responses=0, paired=0, replicas={})
+            )
+    return stages
+
+
+def _aggregate(responses, matched):
     stages = {}
     groups = defaultdict(list)
     phases = defaultdict(lambda: defaultdict(list))

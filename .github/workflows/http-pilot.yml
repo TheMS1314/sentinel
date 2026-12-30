@@ -10,6 +10,10 @@ on:
         description: Use larger PostgreSQL buffers and LZ4 full-page image compression
         type: boolean
         default: false
+      keepalive:
+        description: Reuse one HTTP connection per timed worker without retries
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -39,6 +43,8 @@ jobs:
           docker compose config --quiet
           docker compose up -d --build
       - run: python scripts/container_acceptance.py --http-pilot
+        env:
+          SENTINEL_PILOT_KEEPALIVE: ${{ inputs.keepalive && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:

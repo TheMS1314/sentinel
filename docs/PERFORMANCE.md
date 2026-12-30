@@ -95,7 +95,17 @@ The driver writes `artifacts/http-pilot.json` at the start, after each stage and
 
 Both stages require zero drops, zero failures and scheduled p95 below 250 ms. The same Redis, outbox and replay drills add eight unique approvals outside the timed stages. Full success requires 42,008 reconciled requests and 33,608 mock orders. An internal PostgreSQL pilot result cannot establish HTTP capacity. This test uses local mock payments and excludes live network and settlement costs.
 
-#### Optional replica CPU affinity
+#### Inspecting full driver slots
+
+The full HTTP pilot records the requests holding the eight client slots when a new arrival cannot reserve one. A late wakeup counts as late even if every slot is occupied. The admission rule, schedule and target stay the same.
+
+- Stage `saturation.events` counts failed reservations. `longest_run` counts consecutive saturated arrivals. `oldest_slot_age` summarizes the oldest reservation age in milliseconds at each event.
+- Each event observes eight slots. `queued_observations` counts slots still awaiting worker start across all events. A slow request can appear repeatedly. `unique_requests` counts each affected admission once per stage.
+- `response_timings → stage → during_saturation` repeats the timing breakdown for those distinct requests only. Compare paired coverage with unique admissions before interpreting differences. These are whole-request measurements selected by overlap, biased toward longer requests. They cannot establish which phase was active at the instant of a drop.
+
+For a transport comparison, select `keepalive` in the workflow or set `SENTINEL_PILOT_KEEPALIVE=1` for the driver. This reuses a loopback HTTP/1.1 connection per timed worker and retires idle connections after five seconds. Requests still carry individual credentials. A socket error fails the submission without retry. The default opens fresh connections. `client.reused` counts attempts on already open sockets. Keep placement and database options fixed for comparisons.
+
+### Optional replica CPU affinity
 
 Select `pin_replicas` in the manual workflow to start backend1 on logical CPU 0 and backend2 on CPU 2. The default leaves both replicas under normal scheduling. For a local Linux run, insert these lines after setting `COMPOSE_FILE` in the fresh-stack procedure above, before starting Compose.
 

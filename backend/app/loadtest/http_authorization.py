@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 
-from app.loadtest.paced import measure
+from app.loadtest.paced import measure, SlotTrace
 
 PROFILES = {
     "short": (("steady", 20, 5), ("burst", 40, 2)),
@@ -125,6 +125,7 @@ def run(
     profile="short",
     checkpoint=None,
     timed_http=None,
+    traces=None,
 ):
     stages = PROFILES[profile]
     if profile == "pilot":
@@ -214,13 +215,20 @@ def run(
         # counts every scheduled index, including late and saturated drops.
         started = bytearray(len(bodies))
 
-        send = timed_http(label) if timed_http else http
+        trace = SlotTrace() if traces is not None else None
 
         def offer(index):
             started[index] = 1
-            return submit(bodies[index], send)
+            return submit(
+                bodies[index], timed_http(label, index) if timed_http else http
+            )
 
-        metrics = measure(offer, rate=rate, seconds=seconds, workers=8)
+        metrics = measure(offer, rate=rate, seconds=seconds, workers=8, trace=trace)
+        if trace:
+            if trace.held or trace.events != metrics["dropped_saturated"]:
+                raise AssertionError("Slot trace disagrees with admission counts")
+            traces[label] = trace
+            metrics["saturation"] = trace.summary()
         report["stages"][label] = metrics
         print("HTTP_AUTHORIZATION", label, json.dumps(metrics), flush=True)
         if checkpoint:

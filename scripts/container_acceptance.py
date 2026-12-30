@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.schema_version import SCHEMA_REVISION
 from app.loadtest.paced import measure, percentiles
 from app.loadtest import http_authorization
+from app.loadtest.http_connections import WorkerConnections
 from app.loadtest.http_timings import summarize_responses
 
 if os.environ.get("SENTINEL_ACCEPTANCE") != "1" or not os.environ.get(
@@ -68,20 +69,25 @@ def http(path, body=None, method=None, *, key=KEY, timing=None):
             "Origin": "http://127.0.0.1:8000",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=40) as response:
-            raw = response.read()
-            result = json.loads(raw) if raw.startswith((b"{", b"[")) else raw
-            if timing is not None:
-                elapsed = (time.perf_counter() - start) * 1000
-                verdict = result.get("verdict") if isinstance(result, dict) else None
-                stage, samples = timing
-                samples.append(
-                    (stage, response.headers.get("X-Request-ID"), elapsed, verdict)
+    if timing is not None and timing[3] is not None:
+        status, trace, raw = timing[3].post(path, data, dict(req.header_items()))
+    else:
+        try:
+            with urllib.request.urlopen(req, timeout=40) as response:
+                status, trace, raw = (
+                    response.status,
+                    response.headers.get("X-Request-ID"),
+                    response.read(),
                 )
-            return response.status, result
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+    result = json.loads(raw) if raw.startswith((b"{", b"[")) else raw
+    if timing is not None:
+        elapsed = (time.perf_counter() - start) * 1000
+        verdict = result.get("verdict") if isinstance(result, dict) else None
+        stage, index, samples, _ = timing
+        samples[stage, index] = (stage, trace, elapsed, verdict)
+    return status, result
 
 
 def wait_ready(timeout=120):
@@ -173,16 +179,30 @@ if pilot:
         tmp.replace(destination)
 
     checkpoint({"profile": "pilot", "status": "incomplete", "stages": {}})
-    responses = []
-    result = http_authorization.run(
-        http,
-        compose,
-        wait_ready,
-        policy,
-        purchase,
-        profile="pilot",
-        checkpoint=checkpoint,
-        timed_http=lambda label: partial(http, timing=(label, responses)),
+    responses = {}
+    traces = {}
+    connections = (
+        WorkerConnections() if os.getenv("SENTINEL_PILOT_KEEPALIVE") == "1" else None
+    )
+    try:
+        result = http_authorization.run(
+            http,
+            compose,
+            wait_ready,
+            policy,
+            purchase,
+            profile="pilot",
+            checkpoint=checkpoint,
+            timed_http=lambda label, index: partial(
+                http, timing=(label, index, responses, connections)
+            ),
+            traces=traces,
+        )
+    finally:
+        if connections:
+            connections.close()
+    result["client"] = dict(
+        keepalive=bool(connections), reused=connections.reused if connections else 0
     )
     # Keep log collection outside load, reconciliation and failure drills.
     try:
@@ -190,7 +210,15 @@ if pilot:
     except subprocess.CalledProcessError:
         result["response_timings"] = {"status": "logs_unavailable"}
     else:
-        result["response_timings"] = summarize_responses(responses, lines.splitlines())
+        result["response_timings"] = summarize_responses(
+            responses.values(),
+            lines.splitlines(),
+            affected=[
+                sample
+                for (stage, index), sample in responses.items()
+                if index in traces[stage].affected
+            ],
+        )
     database["after"] = http_authorization.database_profile(compose)
     checkpoint(result)
     check("http_pilot", http_authorization.meets_target(result))
