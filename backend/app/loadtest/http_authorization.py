@@ -126,6 +126,7 @@ def run(
     checkpoint=None,
     timed_http=None,
     traces=None,
+    isolated=False,
 ):
     stages = PROFILES[profile]
     if profile == "pilot":
@@ -223,7 +224,9 @@ def run(
                 bodies[index], timed_http(label, index) if timed_http else http
             )
 
-        metrics = measure(offer, rate=rate, seconds=seconds, workers=8, trace=trace)
+        metrics = measure(
+            offer, rate=rate, seconds=seconds, workers=8, trace=trace, isolated=isolated
+        )
         if trace:
             if trace.held or trace.events != metrics["dropped_saturated"]:
                 raise AssertionError("Slot trace disagrees with admission counts")

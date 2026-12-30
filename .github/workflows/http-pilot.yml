@@ -14,6 +14,10 @@ on:
         description: Reuse one HTTP connection per timed worker without retries
         type: boolean
         default: false
+      paired_clock:
+        description: Use an isolated scheduler with a backup timer on a separate CPU
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -42,8 +46,9 @@ jobs:
           echo 'SENTINEL_RATE_LIMIT_REQUESTS=5000' >> backend/.env
           docker compose config --quiet
           docker compose up -d --build
-      - run: python scripts/container_acceptance.py --http-pilot
+      - run: python scripts/http_pilot.py
         env:
+          SENTINEL_PILOT_PAIRED: ${{ inputs.paired_clock && '1' || '0' }}
           SENTINEL_PILOT_KEEPALIVE: ${{ inputs.keepalive && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()

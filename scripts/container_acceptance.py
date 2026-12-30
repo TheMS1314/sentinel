@@ -112,6 +112,8 @@ def check(name, condition):
 if sys.argv[1:] not in ([], ["--http-pilot"]):
     raise SystemExit("Usage: container_acceptance.py [--http-pilot]")
 pilot = bool(sys.argv[1:])
+if pilot and os.getenv("SENTINEL_PILOT_PAIRED") == "1" and __name__ == "__main__":
+    raise SystemExit("Use scripts/http_pilot.py to launch the isolated scheduler")
 if pilot and compose("port", "nginx", "8080").strip() != b"127.0.0.1:8000":
     raise SystemExit("Pilot requires this Compose project's loopback gateway")
 
@@ -181,6 +183,7 @@ if pilot:
     checkpoint({"profile": "pilot", "status": "incomplete", "stages": {}})
     responses = {}
     traces = {}
+    isolated = os.getenv("SENTINEL_PILOT_PAIRED") == "1"
     connections = (
         WorkerConnections() if os.getenv("SENTINEL_PILOT_KEEPALIVE") == "1" else None
     )
@@ -197,10 +200,16 @@ if pilot:
                 http, timing=(label, index, responses, connections)
             ),
             traces=traces,
+            isolated=isolated,
         )
     finally:
         if connections:
             connections.close()
+    if isolated:
+        result["clock_cpus"] = [
+            int(os.environ["SENTINEL_LOAD_CLOCK_CPU"]),
+            int(os.environ["SENTINEL_LOAD_BACKUP_CPU"]),
+        ]
     result["client"] = dict(
         keepalive=bool(connections), reused=connections.reused if connections else 0
     )

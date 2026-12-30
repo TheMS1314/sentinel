@@ -890,30 +890,31 @@ def transactions_summary(
 @secured.post("/transactions/evaluate")
 def evaluate_transaction(
     body: TransactionIn,
-    db: Session = Depends(get_session),
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "agent")
-    current = active_policy(db, body.agent_id)
-    if current is None:
-        require_agent(principal, body.agent_id, db)
-        raise HTTPException(404, "No active policy for this agent")
-    if not principal.permits_policy(current):
-        raise HTTPException(403, "Agent outside credential scope")
-    policy = AgentPolicy.from_dict(current.policy_json)
-    # The orchestrator compares replays under the agent lock, ignoring
-    # server-owned timestamps and goals for authenticated requests.
-    request = body.domain(policy)
-    return (
-        SentinelOrchestrator(db)
-        .evaluate_transaction(
-            policy,
-            request,
-            actor_id=principal.subject,
-            actor_version=principal.credential_version,
+    # Keep session setup, evaluation and cleanup in one sync worker.
+    with SessionLocal() as db:
+        current = active_policy(db, body.agent_id)
+        if current is None:
+            require_agent(principal, body.agent_id, db)
+            raise HTTPException(404, "No active policy for this agent")
+        if not principal.permits_policy(current):
+            raise HTTPException(403, "Agent outside credential scope")
+        policy = AgentPolicy.from_dict(current.policy_json)
+        # The orchestrator compares replays under the agent lock, ignoring
+        # server-owned timestamps and goals for authenticated requests.
+        request = body.domain(policy)
+        return (
+            SentinelOrchestrator(db)
+            .evaluate_transaction(
+                policy,
+                request,
+                actor_id=principal.subject,
+                actor_version=principal.credential_version,
+            )
+            .__dict__
         )
-        .__dict__
-    )
 
 
 @secured.get("/holds/{request_id}/history")

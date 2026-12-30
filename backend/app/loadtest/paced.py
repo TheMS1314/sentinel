@@ -54,6 +54,7 @@ class SlotTrace:
     def __init__(self):
         self.lock = Lock()
         self.held = {}
+        self.states = None
         self.affected = set()
         self.queued = 0
         self.events = 0
@@ -61,10 +62,27 @@ class SlotTrace:
         self.last = None
         self.oldest_ms = []
 
+    def share(self, count):
+        # One byte per arrival (at most 36,000). Only the clock owns held
+        # and the drop statistics. Workers update the shared lifecycle.
+        ctx = get_context("spawn")
+        self.lock = ctx.Lock()
+        self.states = ctx.RawArray("B", count)
+
     def reserve(self, slots, index):
         with self.lock:
+            if self.states is not None:
+                # At most one entry per slot, including finished workers
+                # awaiting reclamation at this tick. No manager RPCs.
+                self.held = {
+                    i: (start, self.states[i] == 2)
+                    for i, (start, _) in self.held.items()
+                    if self.states[i]
+                }
             now = perf_counter()
             if slots.acquire(False):
+                if self.states is not None:
+                    self.states[index] = 1
                 self.held[index] = (now, False)
                 return True
             self.events += 1
@@ -78,11 +96,17 @@ class SlotTrace:
 
     def begin(self, index):
         with self.lock:
-            self.held[index] = (self.held[index][0], True)
+            if self.states is not None:
+                self.states[index] = 2
+            else:
+                self.held[index] = (self.held[index][0], True)
 
     def release(self, slots, index):
         with self.lock:
-            del self.held[index]
+            if self.states is not None:
+                self.states[index] = 0
+            else:
+                del self.held[index]
             slots.release()
 
     def summary(self):
@@ -141,6 +165,15 @@ class _Schedule:
             self.first_drop,
             self.backup_claims,
             self.max_lag,
+            (
+                self.trace.affected,
+                self.trace.events,
+                self.trace.longest,
+                self.trace.queued,
+                self.trace.oldest_ms,
+            )
+            if self.trace and self.trace.states is not None
+            else None,
         )
 
 
@@ -260,7 +293,7 @@ def measure(
     ):
         raise ValueError("Invalid load profile")
     if trace is not None and isolated:
-        raise ValueError("Slot tracing requires an in-process clock")
+        trace.share(rate * seconds)
     slots = (
         get_context("spawn").BoundedSemaphore(workers)
         if isolated
@@ -320,7 +353,17 @@ def measure(
             args += (trace,)
         for i, value in clock(*args):
             if i is None:
-                start, late, saturated, first_drop, backup_claims, max_lag = value
+                start, late, saturated, first_drop, backup_claims, max_lag, snapshot = (
+                    value
+                )
+                if snapshot is not None:
+                    (
+                        trace.affected,
+                        trace.events,
+                        trace.longest,
+                        trace.queued,
+                        trace.oldest_ms,
+                    ) = snapshot
                 continue
             pending.append(pool.submit(invoke, i, value))
             if len(pending) >= 2 * workers:
@@ -341,6 +384,8 @@ def measure(
         if remaining > 0:
             sleep(remaining)
         elapsed = perf_counter() - start
+    if trace and isolated and any(trace.states):
+        raise AssertionError("Isolated load clock leaked a worker slot")
     return dict(
         rate=rate,
         seconds=seconds,
