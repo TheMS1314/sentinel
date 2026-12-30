@@ -128,7 +128,14 @@ def run(
     traces=None,
     isolated=False,
     warm_connection=None,
+    client_slots=8,
 ):
+    if (
+        type(client_slots) is not int
+        or client_slots not in (8, 24)
+        or (profile != "pilot" and client_slots != 8)
+    ):
+        raise ValueError("Expected eight slots or the explicit 24-slot full pilot")
     stages = PROFILES[profile]
     if profile == "pilot":
         # Leave room for every arrival and recovery submission, even if
@@ -230,7 +237,7 @@ def run(
             offer,
             rate=rate,
             seconds=seconds,
-            workers=8,
+            workers=client_slots,
             trace=trace,
             isolated=isolated,
             warm_connection=warm_connection,

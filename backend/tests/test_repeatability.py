@@ -85,3 +85,15 @@ def test_no_self_reported_pass_overrides_bad_evidence(change):
     data = pilot()
     change(data)
     assert inspect_trial(data)
+
+
+def test_capacity_series_cannot_pass_as_eight_slot_baseline():
+    data = [pilot() for _ in range(4)]
+    for trial in data:
+        for stage in trial["stages"].values():
+            stage.update(workers=24)
+            stage["saturation"].update(peak_reserved=11, admissions_above_eight=7)
+    assert not evaluate(data[:2], data[2:])["passed"]
+    assert evaluate(data[:2], data[2:], slots=24)["passed"]
+    data[0]["stages"]["steady"]["saturation"]["peak_reserved"] = 7
+    assert not evaluate(data[:2], data[2:], slots=24)["passed"]

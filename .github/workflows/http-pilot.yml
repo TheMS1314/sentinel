@@ -2,6 +2,11 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      client_slots:
+        description: Maximum simultaneous client requests (original baseline is 8)
+        type: choice
+        options: ['8', '24']
+        default: '8'
       repeat_pinned:
         description: Run two independent trials with all five tuning options enabled
         type: boolean
@@ -63,6 +68,7 @@ jobs:
           docker compose up -d --build
       - run: python scripts/http_pilot.py
         env:
+          SENTINEL_PILOT_CLIENT_SLOTS: ${{ inputs.client_slots }}
           SENTINEL_PILOT_PAIRED: ${{ (inputs.repeat_pinned || inputs.paired_clock) && '1' || '0' }}
           SENTINEL_PILOT_KEEPALIVE: ${{ (inputs.repeat_pinned || inputs.keepalive) && '1' || '0' }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

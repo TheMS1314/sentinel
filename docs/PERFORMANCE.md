@@ -251,3 +251,9 @@ PYTHONPATH=backend python -m app.loadtest.repeatability \
 ```
 
 A single miss, missing recovery evidence, duplicate run ID, incomplete report or changed profile fails the series. The command checks report consistency and accepts host labels supplied by the operator. It cannot authenticate a report, detect omitted trials or establish a production availability guarantee. Older pilots lack per-run IDs and require a new series.
+
+### Sizing client concurrency separately
+
+The original eight-slot workload remains the default. At 100 arrivals per second, a complete pause of roughly 80 ms can exhaust eight empty slots. To test a larger client pool, explicitly choose `client_slots=24` alongside `repeat_pinned`, or export `SENTINEL_PILOT_CLIENT_SLOTS=24` locally. This allocates one worker per potential simultaneous request over 240 ms of burst traffic. It does not modify the server, four agents, admission deadlines, decision mix, database durability or latency target. There is no queue beyond the reserved slots.
+
+Evaluate this separate series using `--slots 24`. The default gate rejects it. Each stage reports `saturation.peak_reserved` and `saturation.admissions_above_eight`. The latter counts successful reservations with nine or more slots occupied, including the new reservation. It does not predict how an eight-slot run would have behaved. Report both configurations and all misses separately.

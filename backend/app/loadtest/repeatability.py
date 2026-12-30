@@ -8,7 +8,7 @@ from uuid import UUID
 from app.loadtest.http_authorization import PROFILES, meets_target
 
 
-def inspect_trial(data):
+def inspect_trial(data, *, slots=8):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
 
@@ -59,9 +59,18 @@ def inspect_trial(data):
         for label, rate, seconds in PROFILES["pilot"]:
             stage = data["stages"][label]
             count = rate * seconds
+            if slots == 24:
+                peak = stage["saturation"]["peak_reserved"]
+                above = stage["saturation"]["admissions_above_eight"]
+                check(
+                    1 <= peak <= slots
+                    and 0 <= above <= count
+                    and ((peak > 8) == (above > 0)),
+                    label + " occupancy",
+                )
             check(
                 (stage["rate"], stage["seconds"], stage["workers"])
-                == (rate, seconds, 8)
+                == (rate, seconds, slots)
                 and stage["isolated_clock"] is True
                 and stage["warmed_pool"] is True,
                 label + " profile",
@@ -94,12 +103,14 @@ def inspect_trial(data):
     return errors
 
 
-def evaluate(local, hosted):
+def evaluate(local, hosted, *, slots=8):
+    if slots not in (8, 24):
+        raise ValueError("Unsupported slot limit")
     seen = set()
     results = []
     for host, trials in (("local", local), ("hosted", hosted)):
         for data in trials:
-            errors = inspect_trial(data)
+            errors = inspect_trial(data, slots=slots)
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
                 if rid in seen:
@@ -108,6 +119,7 @@ def evaluate(local, hosted):
             results.append(dict(environment=host, errors=errors))
     sufficient = min(len(local), len(hosted)) >= 2
     return dict(
+        client_slots=slots,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -116,6 +128,7 @@ def evaluate(local, hosted):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--slots", type=int, choices=(8, 24), default=8)
     for group in ("local", "hosted"):
         parser.add_argument("--" + group, type=Path, nargs="+", required=True)
     args = parser.parse_args()
@@ -124,7 +137,8 @@ def main():
             *(
                 [json.loads(p.read_text()) for p in files]
                 for files in (args.local, args.hosted)
-            )
+            ),
+            slots=args.slots,
         )
     except (OSError, ValueError):
         parser.error("Could not read a pilot JSON report")

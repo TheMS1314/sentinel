@@ -202,6 +202,7 @@ if pilot:
             traces=traces,
             isolated=isolated,
             warm_connection=connections.warm if connections else None,
+            client_slots=int(os.getenv("SENTINEL_PILOT_CLIENT_SLOTS", "8")),
         )
     finally:
         if connections:
