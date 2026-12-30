@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      limit_evaluations:
+        description: Limit concurrent HTTP evaluations to two per replica before database checkout
+        type: boolean
+        default: false
       client_slots:
         description: Maximum simultaneous client requests (original baseline is 8)
         type: choice
@@ -53,6 +57,9 @@ jobs:
       - name: Enable separate CPU affinity for each backend
         if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
+      - name: Bound HTTP evaluation concurrency
+        if: inputs.limit_evaluations
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-limit.yml" >> "$GITHUB_ENV"
       - name: Warm the PostgreSQL pools
         if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"

@@ -19,6 +19,8 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.concurrency import run_in_threadpool
+from app.core.payment_timing import phase
 from app.api.shadow import ReplayInput, compare
 from app.core.http_limits import RequestLimitsMiddleware
 from sqlalchemy import func, text
@@ -339,6 +341,10 @@ async def lifespan(app):
         raise RuntimeError(
             "Production requires a configured operational alert destination"
         )
+    parallelism = integer("SENTINEL_EVALUATION_CONCURRENCY", 0, minimum=0, maximum=64)
+    app.state.evaluation_slots = (
+        asyncio.BoundedSemaphore(parallelism) if parallelism else None
+    )
     await asyncio.to_thread(warm_database_pool, engine)
     await eval_queue.start()
     stop = asyncio.Event()
@@ -888,12 +894,48 @@ def transactions_summary(
     return {"total": total, "by_verdict": by_verdict}
 
 
+async def _run_evaluation(slots, body, principal, timeout=1.0):
+    """Wait outside the database pool. A timeout only covers admission."""
+    if slots is None:
+        return await run_in_threadpool(_evaluate_http, body, principal)
+    with phase("evaluation_wait"):
+        try:
+            async with asyncio.timeout(timeout):
+                await slots.acquire()
+        except TimeoutError:
+            raise HTTPException(
+                503, "Evaluation capacity unavailable", headers={"Retry-After": "1"}
+            ) from None
+
+    # Cancelling the HTTP waiter cannot stop a synchronous transaction.
+    # Keep its permit until the worker returns, including on errors.
+    def finished(task):
+        slots.release()
+        if not task.cancelled():
+            task.exception()  # Consume exceptions even after client cancellation.
+
+    try:
+        task = asyncio.create_task(run_in_threadpool(_evaluate_http, body, principal))
+    except BaseException:
+        slots.release()
+        raise
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
 @secured.post("/transactions/evaluate")
-def evaluate_transaction(
+async def evaluate_transaction(
     body: TransactionIn,
+    request: Request,
     principal: Principal = Depends(require_api_key),
 ):
     principal.require("admin", "owner", "agent")
+    return await _run_evaluation(
+        getattr(request.app.state, "evaluation_slots", None), body, principal
+    )
+
+
+def _evaluate_http(body, principal):
     # Keep session setup, evaluation and cleanup in one sync worker.
     with SessionLocal() as db:
         current = active_policy(db, body.agent_id)

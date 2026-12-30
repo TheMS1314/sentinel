@@ -35,14 +35,16 @@ def replica_affinity(compose):
     """Record the server process mask, not that of the docker exec probe."""
     probe = (
         "import json, os; print(json.dumps([os.getenv('SENTINEL_PILOT_CPU'), "
-        "sorted(os.sched_getaffinity(1))]))"
+        "sorted(os.sched_getaffinity(1)), int(os.getenv('SENTINEL_EVALUATION_CONCURRENCY', '0'))]))"
     )
     masks = {}
     pinned = []
+    limits = set()
     for replica in ("backend1", "backend2"):
-        requested, actual = json.loads(
+        requested, actual, limit = json.loads(
             compose("exec", "-T", replica, "python", "-c", probe)
         )
+        limits.add(limit)
         if requested is not None:
             if not requested.isdecimal() or actual != [int(requested)]:
                 raise AssertionError(f"Unexpected CPU affinity for {replica}")
@@ -50,7 +52,13 @@ def replica_affinity(compose):
         masks[replica] = actual
     if pinned and len(set(pinned)) != 2:
         raise AssertionError("Pin both replicas to distinct CPUs")
-    return {"pinned": bool(pinned), "allowed_cpus": masks}
+    if len(limits) != 1:
+        raise AssertionError("Mismatched evaluation concurrency")
+    return {
+        "pinned": bool(pinned),
+        "allowed_cpus": masks,
+        "evaluation_limit": limits.pop(),
+    }
 
 
 def snapshot(compose, prefix):

@@ -1,0 +1,6 @@
+# Optional admission control. Waiting still occupies a timed HTTP client slot.
+services:
+  backend1: &limit
+    environment:
+      SENTINEL_EVALUATION_CONCURRENCY: '2'
+  backend2: *limit

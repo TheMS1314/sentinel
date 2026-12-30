@@ -8,7 +8,7 @@ from uuid import UUID
 from app.loadtest.http_authorization import PROFILES, meets_target
 
 
-def inspect_trial(data, *, slots=8):
+def inspect_trial(data, *, slots=8, evaluation_limit=0):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
 
@@ -33,6 +33,10 @@ def inspect_trial(data, *, slots=8):
             affinity["pinned"] is True
             and affinity["allowed_cpus"] == {"backend1": [0], "backend2": [2]},
             "placement",
+        )
+        check(
+            affinity.get("evaluation_limit", 0) == evaluation_limit,
+            "evaluation concurrency",
         )
         cpus = data["clock_cpus"]
         check(
@@ -103,14 +107,14 @@ def inspect_trial(data, *, slots=8):
     return errors
 
 
-def evaluate(local, hosted, *, slots=8):
+def evaluate(local, hosted, *, slots=8, evaluation_limit=0):
     if slots not in (8, 24):
         raise ValueError("Unsupported slot limit")
     seen = set()
     results = []
     for host, trials in (("local", local), ("hosted", hosted)):
         for data in trials:
-            errors = inspect_trial(data, slots=slots)
+            errors = inspect_trial(data, slots=slots, evaluation_limit=evaluation_limit)
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
                 if rid in seen:
@@ -120,6 +124,7 @@ def evaluate(local, hosted, *, slots=8):
     sufficient = min(len(local), len(hosted)) >= 2
     return dict(
         client_slots=slots,
+        evaluation_limit=evaluation_limit,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -128,6 +133,7 @@ def evaluate(local, hosted, *, slots=8):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evaluation-limit", type=int, choices=(0, 2), default=0)
     parser.add_argument("--slots", type=int, choices=(8, 24), default=8)
     for group in ("local", "hosted"):
         parser.add_argument("--" + group, type=Path, nargs="+", required=True)
@@ -139,6 +145,7 @@ def main():
                 for files in (args.local, args.hosted)
             ),
             slots=args.slots,
+            evaluation_limit=args.evaluation_limit,
         )
     except (OSError, ValueError):
         parser.error("Could not read a pilot JSON report")
