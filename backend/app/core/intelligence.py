@@ -263,6 +263,7 @@ _DISPATCH = (
     .execution_options(populate_existing=True)
     .where(TransactionRecord.request_id == bindparam("dispatch_id"))
 )
+_TIMED_DISPATCH = _DISPATCH.add_columns(func.clock_timestamp())
 _LOCKED_POLICY = (
     select(PolicyRecord.agent_id, PolicyRecord.owner_human_id, PolicyRecord.policy_id)
     .where(PolicyRecord.agent_id == bindparam("agent"), PolicyRecord.active)
@@ -348,9 +349,10 @@ def confirmed_dispatch_threat(db, tx):
     return None
 
 
-def dispatch_context(db, request_id):
+def dispatch_context(db, request_id, *, timed=False):
     """Refresh the payment, submission and decision in one snapshot after locking."""
-    return db.execute(_DISPATCH, {"dispatch_id": request_id}).one_or_none()
+    statement = _TIMED_DISPATCH if timed else _DISPATCH
+    return db.execute(statement, {"dispatch_id": request_id}).one_or_none()
 
 
 def dispatch_authority(db, request_id):

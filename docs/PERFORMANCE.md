@@ -228,3 +228,11 @@ For a controlled comparison, use fresh databases, the same eight driver workers,
 Select `warm_pool` or append `docker-compose.http-pool.yml` to the pilot Compose files. This profile reserves ten connections per replica during startup and probes each with `SELECT 1`. It sets `SENTINEL_DB_WARM_CONNECTIONS=10` (default 0, bounded by the configured pool size) and `SENTINEL_DB_RECYCLE_SECONDS=0` (default 300, zero disables age-based recycling). Checkout health checks remain enabled. An unavailable connection can still require replacement. Budget for all replica pools, overflow, migrations, and administrative connections before enabling this profile.
 
 Compare `database.before` and `database.after` for the runtime role's session count and newest session start time. A newer start indicates at least one new session still present at sampling time. These snapshots cannot count short-lived reconnects or establish that a particular request waited on a connection.
+
+### Authorization and dispatch round trips
+
+For a provisional approval with prior payment history, PostgreSQL service sessions append the attempt and read the latest 200 eligible behavioral observations in one statement under the agent lock. The modifying CTE runs once even when the history query is empty. A later failure rolls back the append with the decision. Replays bypass the append. Blocks skip the history query. Sessions outside the service projection retain the separate, scoped history lookup.
+
+Registered merchant checks take shared row locks during evaluation and dispatch. Independent readers can proceed while edits still wait. After the dispatch guard and claim locks, PostgreSQL reads the database clock with the payment context. The conditional pending-to-processing update checks expiration again after authority and merchant checks. A missed deadline creates no claim or gateway call. The claim still commits before external I/O.
+
+For comparison with PR #54, enable all five HTTP pilot options. Inspect scheduled latency and saturation alongside authorization, dispatch, claim and commit timings. The synthetic merchant-name workload does not exercise registered merchant row contention. Use the PostgreSQL concurrency tests in `test_merchant_identity.py` for that case.

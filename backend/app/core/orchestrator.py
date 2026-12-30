@@ -57,6 +57,9 @@ _CLAIMED = (
     .where(
         PaymentRecord.request_id == bindparam("claim_id"),
         PaymentRecord.state == "pending",
+        # Guard checks can wait on authority or merchant locks. Do not journal
+        # a payment that expired during that wait.
+        PaymentRecord.dispatch_expires_at > func.clock_timestamp(),
     )
     .values(state="processing", error=None, updated_at=func.clock_timestamp())
     .returning(PaymentRecord.request_id, PaymentRecord.amount_paise)
@@ -401,15 +404,12 @@ class SentinelOrchestrator:
                     decision = result_to_decision(request, result)
                 # Rule evaluation uses exact financial and velocity totals.
                 # Only approvals need up to 200 behavioral observations.
-                if decision.verdict == "APPROVE":
-                    timestamp = utc_timestamp(request.requested_at_iso)
-                    history = (
-                        self.audit.risk_history(request.agent_id, timestamp)
-                        if has_history
-                        else []
-                    )
-                self.audit.log_transaction(
-                    request, scenario_tag, actor_id, actor_version, return_record=False
+                history = self.audit.append_attempt(
+                    request,
+                    scenario_tag,
+                    actor_id,
+                    actor_version,
+                    read_history=decision.verdict == "APPROVE" and has_history,
                 )
                 if decision.verdict == "APPROVE":
                     score = self.risk_scorer.evaluate(
@@ -486,26 +486,30 @@ class SentinelOrchestrator:
                             )
         return decision
 
+    def _expire_payment(self, payment):
+        payment.state = "expired"
+        payment.error = "Approval expired before dispatch; submit a fresh request"
+        payment.updated_at = processing_time(self.db)
+        self.audit.update_razorpay_status(payment.request_id, "expired", None)
+        return {"status": "expired"}
+
     def dispatch_payment(self, request_id):
         # A durable pending row is an outbox entry. Claim before external IO.
         # Unknown outcomes must be reconciled, NEVER blindly resubmitted.
         with phase("claim"), dispatch_transaction(self.db, request_id) as guard:
-            context = dispatch_context(self.db, request_id)
+            timed = self.db.bind.dialect.name == "postgresql"
+            context = dispatch_context(self.db, request_id, timed=timed)
             if context is None:
                 return {"status": "not_sent"}
-            tx, payment = context
+            tx, payment = context[:2]
             if payment.state != "pending":
                 return {"status": payment.state, "order_id": payment.order_id}
-            if payment.dispatch_expires_at is None or utc(
-                payment.dispatch_expires_at
-            ) <= processing_time(self.db):
-                payment.state, payment.error = (
-                    "expired",
-                    "Approval expired before dispatch; submit a fresh request",
-                )
-                payment.updated_at = processing_time(self.db)
-                self.audit.update_razorpay_status(request_id, "expired", None)
-                return {"status": "expired"}
+            now = context[2] if timed else processing_time(self.db)
+            if (
+                payment.dispatch_expires_at is None
+                or utc(payment.dispatch_expires_at) <= now
+            ):
+                return self._expire_payment(payment)
             blocked = (
                 (
                     "Payment dispatch is paused by this deployment"
@@ -522,7 +526,18 @@ class SentinelOrchestrator:
                 payment.updated_at = processing_time(self.db)
                 self.audit.update_razorpay_status(request_id, "guard_hold", None)
                 return {"status": "guard_hold", "reason": blocked}
+            if not timed and utc(payment.dispatch_expires_at) <= processing_time(
+                self.db
+            ):
+                return self._expire_payment(payment)
             if _claim_payment(self.db, payment) != 1:
+                # Only the rare failed conditional update needs another read.
+                self.db.refresh(payment, with_for_update=True)
+                if payment.state == "pending" and (
+                    payment.dispatch_expires_at is None
+                    or utc(payment.dispatch_expires_at) <= processing_time(self.db)
+                ):
+                    return self._expire_payment(payment)
                 raise ConflictError("Payment dispatch claim changed concurrently")
             amount = payment.amount_paise / 100
             merchant_id = tx.merchant_id

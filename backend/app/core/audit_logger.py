@@ -273,6 +273,33 @@ _APPEND_TRANSACTION = (
 )
 
 
+_REQUEST_FIELDS = tuple(field.name for field in fields(TransactionRequest))
+_ATTEMPT_FIELDS = (
+    *_REQUEST_FIELDS,
+    "scenario_tag",
+    "submitted_by",
+    "submitted_credential_version",
+)
+
+
+def _transaction_values(request, scenario_tag, actor_id, actor_version):
+    return dict(
+        {name: getattr(request, name) for name in _REQUEST_FIELDS},
+        scenario_tag=scenario_tag,
+        submitted_by=actor_id,
+        submitted_credential_version=actor_version,
+    )
+
+
+# PostgreSQL executes an unreferenced modifying CTE exactly once, even if
+# the history SELECT returns no rows. Both see the pre-append snapshot.
+_APPEND_WITH_HISTORY = _PROJECTED_RISK_HISTORY.add_cte(
+    _APPEND_TRANSACTION.values(
+        **{key: bindparam("append_" + key) for key in _ATTEMPT_FIELDS}
+    ).cte("append_attempt")
+)
+
+
 class AuditLogger:
     def __init__(self, db: Session):
         self.db = db
@@ -286,22 +313,7 @@ class AuditLogger:
         *,
         return_record: bool = True,
     ) -> TransactionRecord | None:
-        values = dict(
-            request_id=request.request_id,
-            agent_id=request.agent_id,
-            merchant_name=request.merchant_name,
-            merchant_category=request.merchant_category,
-            merchant_id=request.merchant_id,
-            merchant_version=request.merchant_version,
-            amount=request.amount,
-            requested_at_hour=request.requested_at_hour,
-            requested_at_iso=request.requested_at_iso,
-            stated_intent=request.stated_intent,
-            raw_agent_goal=request.raw_agent_goal,
-            scenario_tag=scenario_tag,
-            submitted_by=actor_id,
-            submitted_credential_version=actor_version,
-        )
+        values = _transaction_values(request, scenario_tag, actor_id, actor_version)
         if not return_record and self.db.bind.dialect.name == "postgresql":
             # Keep pending writes visible. The authorization path needs neither
             # a generated primary key nor an ORM object for this append.
@@ -538,16 +550,44 @@ class AuditLogger:
             )
         return int(committed), int(count), True
 
+    def append_attempt(
+        self, request, scenario_tag, actor_id, actor_version, *, read_history
+    ):
+        """Run inside the authorization transaction, before writing its decision."""
+        if read_history:
+            timestamp = utc_timestamp(request.requested_at_iso)
+            if use_payment_exposure(self.db):
+                values = _transaction_values(
+                    request, scenario_tag, actor_id, actor_version
+                )
+                self.db.flush()
+                return self._history_query(
+                    request.agent_id, timestamp, _APPEND_WITH_HISTORY, values
+                )
+            history = self.risk_history(request.agent_id, timestamp)
+        else:
+            history = []
+        self.log_transaction(
+            request, scenario_tag, actor_id, actor_version, return_record=False
+        )
+        return history
+
     def risk_history(self, agent_id, timestamp):
         """Only created, captured or mock orders contribute behavioral observations.
 
         Payment state is authoritative here. Keep the full audit projection for
         callers needing decision details, intent or replay.
         """
-        rows = self.db.execute(
-            _PROJECTED_RISK_HISTORY if use_payment_exposure(self.db) else _RISK_HISTORY,
-            {"risk_agent": agent_id, "risk_before": timestamp.isoformat()},
+        statement = (
+            _PROJECTED_RISK_HISTORY if use_payment_exposure(self.db) else _RISK_HISTORY
         )
+        return self._history_query(agent_id, timestamp, statement)
+
+    def _history_query(self, agent_id, timestamp, statement, append=None):
+        params = {"risk_agent": agent_id, "risk_before": timestamp.isoformat()}
+        if append is not None:
+            params.update({"append_" + k: v for k, v in append.items()})
+        rows = self.db.execute(statement, params)
         return [
             _ApprovedObservation(_RiskRequest(float(amount), hour, merchant, category))
             for amount, hour, merchant, category, stamp in rows
