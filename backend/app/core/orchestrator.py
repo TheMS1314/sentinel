@@ -404,15 +404,12 @@ class SentinelOrchestrator:
                     decision = result_to_decision(request, result)
                 # Rule evaluation uses exact financial and velocity totals.
                 # Only approvals need up to 200 behavioral observations.
-                if decision.verdict == "APPROVE":
-                    timestamp = utc_timestamp(request.requested_at_iso)
-                    history = (
-                        self.audit.risk_history(request.agent_id, timestamp)
-                        if has_history
-                        else []
-                    )
-                self.audit.log_transaction(
-                    request, scenario_tag, actor_id, actor_version, return_record=False
+                history = self.audit.append_attempt(
+                    request,
+                    scenario_tag,
+                    actor_id,
+                    actor_version,
+                    read_history=decision.verdict == "APPROVE" and has_history,
                 )
                 if decision.verdict == "APPROVE":
                     score = self.risk_scorer.evaluate(

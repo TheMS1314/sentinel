@@ -500,8 +500,8 @@ def test_rule_block_skips_history_but_next_approval_reads_it(db):
         return_value={"status": "mock", "order_id": "mock_" + uid()}
     )
     assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
-    history = MagicMock(wraps=worker.audit.risk_history)
-    worker.audit.risk_history = history
+    history = MagicMock(wraps=worker.audit._history_query)
+    worker.audit._history_query = history
     assert (
         worker.evaluate_transaction(policy, request(policy, amount=99999)).verdict
         == "BLOCK"
@@ -786,3 +786,51 @@ def test_dispatch_expiry_during_guard_never_calls_gateway(db, monkeypatch):
         .razorpay_status
         == "expired"
     )
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL append CTE")
+@pytest.mark.parametrize("with_history", [False, True])
+def test_append_attempt_is_atomic_with_history_and_rollback(db, with_history):
+    from sqlalchemy import event
+    from app.core.audit_logger import AuditLogger
+    from app.models.db import TransactionRecord
+
+    policy = make_policy(db)
+    worker = SentinelOrchestrator(db)
+    if with_history:
+        worker.gateway.create_order = MagicMock(
+            return_value={"status": "mock", "order_id": "mock_" + uid()}
+        )
+        assert worker.evaluate_transaction(policy, request(policy)).verdict == "APPROVE"
+    req = request(policy)
+    audit = AuditLogger(db)
+    expected = audit.risk_history(
+        policy.agent_id, datetime.fromisoformat(req.requested_at_iso)
+    )
+    assert bool(expected) == with_history
+    sql = []
+
+    def capture(conn, cursor, statement, *args):
+        sql.append(statement.lower())
+
+    event.listen(db.bind, "before_cursor_execute", capture)
+    try:
+        actual = audit.append_attempt(
+            req, "history-probe", "tester", 7, read_history=True
+        )
+    finally:
+        event.remove(db.bind, "before_cursor_execute", capture)
+    assert actual == expected
+    assert len(sql) == 1
+    assert "insert into transactions" in sql[0] and "risk_observations" in sql[0]
+    query = db.query(TransactionRecord).filter_by(request_id=req.request_id)
+    row = query.one()
+    assert (row.scenario_tag, row.submitted_by, row.submitted_credential_version) == (
+        "history-probe",
+        "tester",
+        7,
+    )
+    for key, value in vars(req).items():
+        assert (float(row.amount) if key == "amount" else getattr(row, key)) == value
+    db.rollback()
+    assert query.one_or_none() is None
