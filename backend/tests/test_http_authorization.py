@@ -145,7 +145,7 @@ def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
         assert args == ("redis",)
         online = command == "start"
 
-    def measure(offer, *, rate, seconds, workers):
+    def measure(offer, *, rate, seconds, workers, trace):
         calls.append((rate, seconds, workers))
         for i in range(rate * seconds):
             if drop and i == 1:
@@ -161,7 +161,7 @@ def test_pilot_schedule_and_recovery_without_wall_clock(monkeypatch, drop):
     )
     timed = []
 
-    def timed_http(label):
+    def timed_http(label, index):
         def send(path, body, *, key):
             timed.append(label)
             return http(path, body, key=key)

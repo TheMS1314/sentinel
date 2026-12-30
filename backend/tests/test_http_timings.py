@@ -94,3 +94,23 @@ def test_phase_percentiles_filter_unknown_and_invalid_fields():
     assert result["replicas"]["backend1"]["APPROVE"]["payment_ms"] == {
         "claim": {"count": 2, "p50_ms": 2, "p95_ms": 3, "p99_ms": 3}
     }
+
+
+def test_saturation_subset_preserves_global_ambiguity():
+    responses = [
+        ("steady", "private-a", 10, "APPROVE"),
+        ("burst", "private-b", 30, "BLOCK"),
+        ("burst", "private-a", 80, "APPROVE"),
+    ]
+    report = summarize_responses(
+        responses, [log("private-a"), log("private-b")], affected=responses[1:]
+    )
+    assert report["steady"]["during_saturation"]["responses"] == 0
+    affected = report["burst"]["during_saturation"]
+    assert affected["responses"] == 2
+    assert affected["paired"] == 1
+    assert (
+        affected["replicas"]["backend1"]["BLOCK"]["outside_server_timer"]["p95_ms"]
+        == 25
+    )
+    assert "private" not in json.dumps(report)
