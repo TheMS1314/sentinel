@@ -272,3 +272,7 @@ PYTHONPATH=backend python -m app.loadtest.repeatability --socket --x86 \
 ```
 
 The verifier checks the driver architecture, eight-slot occupancy, and all twenty runtime connections at both snapshots. PostgreSQL identifies Unix socket clients by a null address and port −1. The snapshots cannot detect a short-lived connection between samples. No rate, deadline, slot, durability or recovery thresholds change. These results describe co-located services and do not characterize a remote database.
+
+For a separate Linux experiment, select `sync_writes` or append `docker-compose.http-sync.yml` last and use `--sync-writes` when comparing reports. PostgreSQL performs synchronous WAL writes with `open_datasync` instead of the usual separate `fdatasync`. WAL I/O timings are enabled. Inspect the write time as well as the sync time since the cost can shift between them. When the hosted runner exposes a separate ext4 or XFS mount at /mnt, this option places the disposable database there. Otherwise Docker's disk-backed volume remains in use. The job summary records the placement. Use only for disposable tests. No data is expected to survive runner destruction.
+
+The paired primary timer wakes 750 microseconds early and yields until the scheduled instant. Its backup still wakes one millisecond after the original due time. The original scheduled timestamp governs latency and the one-interval drop rule for both.

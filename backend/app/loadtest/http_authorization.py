@@ -382,6 +382,10 @@ def database_profile(compose):
             'fsync',current_setting('fsync'),
             'synchronous_commit',current_setting('synchronous_commit'),
             'full_page_writes',current_setting('full_page_writes'),
+            'wal_sync_method',current_setting('wal_sync_method'),
+            'track_wal_io_timing',current_setting('track_wal_io_timing'),
+            'wal_write',wal_write,'wal_sync',wal_sync,
+            'wal_write_time',wal_write_time,'wal_sync_time',wal_sync_time,
             'wal_bytes',wal_bytes,'wal_fpi',wal_fpi,
             'wal_buffers_full',wal_buffers_full,'stats_reset',stats_reset
         ) FROM pg_stat_wal

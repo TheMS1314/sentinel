@@ -122,3 +122,16 @@ def test_socket_x86_gate_rejects_mixed_transport_architecture_and_extra_slots():
     r["database"]["after"]["socket_connections"] = 20
     r["stages"]["burst"]["saturation"]["peak_reserved"] = 9
     assert not passed()
+
+
+def test_sync_write_profile_requires_evidence_from_both_snapshots():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for db in trial["database"].values():
+            db.update(wal_sync_method="open_datasync", track_wal_io_timing="on")
+    assert evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    trials[-1]["database"]["after"] = dict(
+        trials[-1]["database"]["after"], wal_sync_method="fdatasync"
+    )
+    assert not evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]

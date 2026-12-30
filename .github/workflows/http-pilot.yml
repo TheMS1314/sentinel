@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      sync_writes:
+        description: Use synchronous WAL writes on disk and prefer a separate runner data disk
+        type: boolean
+        default: false
       local_socket:
         description: Connect API replicas over a shared PostgreSQL socket with SCRAM
         type: boolean
@@ -73,6 +77,20 @@ jobs:
       - name: Enable buffered PostgreSQL profile
         if: inputs.repeat_pinned || inputs.buffer_wal
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
+      - name: Choose disk for synchronous writes
+        if: inputs.sync_writes
+        run: |
+          files="$COMPOSE_FILE:docker-compose.http-sync.yml"
+          # Use only a dedicated disk filesystem. Never substitute a RAM disk.
+          if mountpoint -q /mnt && [[ "$(findmnt -no FSTYPE -T /mnt)" =~ ^(ext4|xfs)$ ]]; then
+            disk=$(sudo mktemp -d /mnt/sentinel-pg.XXXXXXXX)
+            printf 'volumes:\n  sentinel_pgdata:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: %s\n' "$disk" > "$RUNNER_TEMP/pilot-disk.yml"
+            files="$files:$RUNNER_TEMP/pilot-disk.yml"
+            echo 'Database on separate /mnt disk' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Database on default Docker volume' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "COMPOSE_FILE=$files" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
           openssl req -x509 -newkey rsa:2048 -nodes -keyout artifacts/alert-certs/server.key -out artifacts/alert-certs/server.crt -days 1 -subj '/CN=alerts' -addext 'subjectAltName=DNS:alerts'

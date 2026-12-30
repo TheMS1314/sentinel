@@ -8,7 +8,7 @@ from uuid import UUID
 from app.loadtest.http_authorization import PROFILES, meets_target
 
 
-def inspect_trial(data, *, slots=8, socket=False, x86=False):
+def inspect_trial(data, *, slots=8, socket=False, x86=False, sync_writes=False):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
 
@@ -44,6 +44,13 @@ def inspect_trial(data, *, slots=8, socket=False, x86=False):
         )
         for point in ("before", "after"):
             db = data["database"][point]
+            method = db.get("wal_sync_method", "fdatasync")
+            check(
+                method == ("open_datasync" if sync_writes else "fdatasync"),
+                point + " WAL sync method",
+            )
+            if sync_writes:
+                check(db.get("track_wal_io_timing") == "on", point + " WAL I/O timing")
             if socket:
                 check(
                     db.get("socket_connections") == 20
@@ -113,14 +120,16 @@ def inspect_trial(data, *, slots=8, socket=False, x86=False):
     return errors
 
 
-def evaluate(local, hosted, *, slots=8, socket=False, x86=False):
+def evaluate(local, hosted, *, slots=8, socket=False, x86=False, sync_writes=False):
     if slots not in (8, 24):
         raise ValueError("Unsupported slot limit")
     seen = set()
     results = []
     for host, trials in (("local", local), ("hosted", hosted)):
         for data in trials:
-            errors = inspect_trial(data, slots=slots, socket=socket, x86=x86)
+            errors = inspect_trial(
+                data, slots=slots, socket=socket, x86=x86, sync_writes=sync_writes
+            )
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
                 if rid in seen:
@@ -132,6 +141,7 @@ def evaluate(local, hosted, *, slots=8, socket=False, x86=False):
         client_slots=slots,
         transport="socket" if socket else "tcp",
         require_x86=x86,
+        sync_writes=sync_writes,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -140,6 +150,7 @@ def evaluate(local, hosted, *, slots=8, socket=False, x86=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sync-writes", action="store_true")
     parser.add_argument("--socket", action="store_true")
     parser.add_argument("--x86", action="store_true")
     parser.add_argument("--slots", type=int, choices=(8, 24), default=8)
@@ -155,6 +166,7 @@ def main():
             slots=args.slots,
             socket=args.socket,
             x86=args.x86,
+            sync_writes=args.sync_writes,
         )
     except (OSError, ValueError):
         parser.error("Could not read a pilot JSON report")
