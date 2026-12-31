@@ -65,15 +65,26 @@ _CLAIMED = (
     .returning(PaymentRecord.request_id, PaymentRecord.amount_paise)
     .cte("claimed")
 )
-_RECORD_CLAIM = insert(DispatchClaim.__table__).from_select(
-    ["request_id", "amount_paise", "claimed_at"],
-    select(_CLAIMED.c.request_id, _CLAIMED.c.amount_paise, func.clock_timestamp()),
+_RECORD_CLAIM = (
+    insert(DispatchClaim.__table__)
+    .from_select(
+        ["request_id", "amount_paise", "claimed_at"],
+        select(_CLAIMED.c.request_id, _CLAIMED.c.amount_paise, func.clock_timestamp()),
+    )
+    .returning(DispatchClaim.request_id)
 )
 
 
 def _claim_payment(db, payment):
     if db.bind.dialect.name == "postgresql":
-        return db.execute(_RECORD_CLAIM, {"claim_id": payment.request_id}).rowcount
+        claimed = db.execute(
+            _RECORD_CLAIM, {"claim_id": payment.request_id}
+        ).scalar_one_or_none()
+        if claimed is None:
+            return 0
+        if claimed != payment.request_id:
+            raise RuntimeError("Dispatch journal request mismatch")
+        return 1
     # SQLite lacks data-modifying CTEs. The surrounding transaction still
     # commits the state change and journal together.
     changed = db.execute(

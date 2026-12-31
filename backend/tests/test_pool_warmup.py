@@ -56,3 +56,65 @@ def test_pool_warmup_holds_distinct_sessions_then_releases_all(monkeypatch, fail
         assert engine.pool.checkedout() == 0
     finally:
         engine.dispose()
+
+
+def test_prepared_reuse_verified_for_each_session(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("SENTINEL_VERIFY_PREPARED", "1")
+    monkeypatch.setenv("SENTINEL_DB_WARM_CONNECTIONS", "2")
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    engine.dialect.driver = "psycopg"
+    engine.pool.size.return_value = 2
+    conn = engine.connect.return_value.__enter__.return_value
+    conn.exec_driver_sql.return_value.scalar_one.side_effect = [1] * 15 + [False]
+    with pytest.raises(RuntimeError, match="reuse not observed"):
+        warm_database_pool(engine)
+    assert engine.connect.call_count == 2
+    assert "pg_prepared_statements" in conn.exec_driver_sql.call_args.args[0]
+    monkeypatch.setenv("SENTINEL_DB_WARM_CONNECTIONS", "0")
+    with pytest.raises(RuntimeError, match="requires warm"):
+        warm_database_pool(engine)
+
+
+def test_extended_protocol_scope_is_bound_locally():
+    from unittest.mock import MagicMock
+    import json
+    from app.models.db import bind_database_scope
+
+    connection = MagicMock()
+    connection.dialect.name = "postgresql"
+    connection.dialect.driver = "psycopg"
+    reader = SimpleNamespace(role="owner", owner_id="tenant'quoted", agent_ids=["a"])
+    bind_database_scope(
+        SimpleNamespace(info={"reader": reader}),
+        SimpleNamespace(nested=False),
+        connection,
+    )
+    sql, params = connection.execute.call_args.args
+    assert str(sql) == "SELECT set_config('sentinel.scope', :scope, true)"
+    assert json.loads(params["scope"]) == {
+        "role": "owner",
+        "owner": reader.owner_id,
+        "agents": ["a"],
+    }
+
+
+@pytest.mark.parametrize("returned, expected", [("id", 1), (None, 0), ("other", None)])
+def test_claim_uses_returned_request_even_when_rowcount_is_unknown(returned, expected):
+    from unittest.mock import MagicMock
+    from app.core.orchestrator import _claim_payment
+
+    db = MagicMock()
+    db.bind.dialect.name = "postgresql"
+    result = db.execute.return_value
+    result.rowcount = -1
+    result.scalar_one_or_none.return_value = returned
+    payment = SimpleNamespace(request_id="id")
+    if expected is None:
+        with pytest.raises(RuntimeError, match="mismatch"):
+            _claim_payment(db, payment)
+    else:
+        assert _claim_payment(db, payment) == expected
+    result.scalar_one_or_none.assert_called_once_with()

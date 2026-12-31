@@ -175,3 +175,16 @@ def test_distinct_core_gate_checks_siblings_and_timer_overlap():
     trials[0]["clock_cpus"] = [3, 2]
     trials[0]["replica_affinity"]["topology"]["1"] = [0, 0]
     assert not evaluate(trials[:2], trials[2:], distinct_cores=True)["passed"]
+
+
+def test_prepared_client_profile_cannot_mix_with_baseline():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for db in trial["database"].values():
+            db.update(prepared_clients=20, socket_connections=20, local_scram=True)
+        for stage in trial["stages"].values():
+            stage["saturation"].update(peak_reserved=8, admissions_above_eight=0)
+    assert evaluate(trials[:2], trials[2:], prepared=True, socket=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:], socket=True)["passed"]
+    trials[1]["database"]["before"]["prepared_clients"] = 19
+    assert not evaluate(trials[:2], trials[2:], prepared=True, socket=True)["passed"]

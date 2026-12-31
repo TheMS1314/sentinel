@@ -207,16 +207,6 @@ def _clock(*args, dedicated=False):
     yield schedule.result()
 
 
-def _yield_until(due):
-    # Start waking just before the tick. Each yield releases the GIL so a
-    # preempted primary does not prevent the backup from acquiring it.
-    remaining = due - perf_counter()
-    if remaining > 0.00075:
-        sleep(remaining - 0.00075)
-    while perf_counter() < due:
-        sleep(0)
-
-
 def _paired_clock(sender, cpu, backup, *args):
     # Independent Linux timer wakeups share one admission decision and pipe.
     # The backup sleeps through normal dispatch and never retries a drop.
@@ -245,7 +235,9 @@ def _paired_clock(sender, cpu, backup, *args):
             if secondary:
                 _wait_until(due + 0.001, 0)
             else:
-                _yield_until(due)
+                # Bound polling to 1% of a CPU at 100/s. Repeated sleep(0)
+                # calls can put the clock behind other runnable processes.
+                _wait_until(due, 0.0001)
             with lock:
                 message = schedule.claim(i, due, secondary)
                 if message:

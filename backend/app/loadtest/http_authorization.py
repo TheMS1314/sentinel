@@ -381,6 +381,9 @@ def database_profile(compose):
         SELECT json_build_object(
             'runtime_connections',(SELECT count(*) FROM pg_stat_activity
                 WHERE datname=current_database() AND usename='sentinel_runtime'),
+            'prepared_clients',(SELECT count(*) FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='sentinel_runtime'
+                AND application_name='sentinel_prepared'),
             'socket_connections',(SELECT count(*) FROM pg_stat_activity
                 WHERE datname=current_database() AND usename='sentinel_runtime'
                 AND client_port=-1 AND client_addr IS NULL),

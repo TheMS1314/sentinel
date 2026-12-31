@@ -6,6 +6,8 @@ from threading import RLock
 from sqlalchemy import text
 from app.core.payment_timing import phase
 
+_LOCK = text("SELECT pg_advisory_xact_lock(:key)")
+_SHARED_LOCK = text("SELECT pg_advisory_xact_lock_shared(:key)")
 _local = RLock()  # SQLite is used only by isolated unit tests.
 
 
@@ -18,13 +20,9 @@ def agent_transaction(db, agent_id, *, shared=False):
                 key = int.from_bytes(
                     sha256(agent_id.encode()).digest()[:8], "big", signed=True
                 )
-                statement = (
-                    "SELECT pg_advisory_xact_lock_shared(:key)"
-                    if shared
-                    else "SELECT pg_advisory_xact_lock(:key)"
-                )
+                statement = _SHARED_LOCK if shared else _LOCK
                 with phase("guard_lock" if shared else "agent_lock"):
-                    db.execute(text(statement), {"key": key})
+                    db.execute(statement, {"key": key})
             yield
             with phase("claim_commit" if shared else "authorization_commit"):
                 db.commit()

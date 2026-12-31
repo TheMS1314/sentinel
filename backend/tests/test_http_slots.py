@@ -123,13 +123,13 @@ def test_occupancy_counts_admissions_over_reference_limit():
     assert trace.events == 1
 
 
-def test_paired_primary_yields_until_due_without_changing_deadline(monkeypatch):
-    ticks = iter([1.0, 1.9996, 1.9999, 2.0])
+def test_paired_primary_polls_only_final_100us(monkeypatch):
+    ticks = iter([1.0, 1.99991, 1.99999, 2.0])
     sleeps = []
     monkeypatch.setattr(paced, "perf_counter", lambda: next(ticks))
     monkeypatch.setattr(paced, "sleep", sleeps.append)
-    paced._yield_until(2.0)
-    assert sleeps == [pytest.approx(0.99925), 0, 0]
+    paced._wait_until(2.0, 0.0001)
+    assert sleeps == [pytest.approx(0.9999)]
     monkeypatch.setattr(paced, "perf_counter", lambda: 2.01)
-    paced._yield_until(2.0)
-    assert len(sleeps) == 3
+    paced._wait_until(2.0, 0.0001)
+    assert len(sleeps) == 1

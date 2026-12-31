@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      prepared:
+        description: Exercise psycopg 3 automatic statement preparation on warm sockets
+        type: boolean
+        default: false
       distinct_cores:
         description: Pin APIs to distinct reported cores in the repeated profile
         type: boolean
@@ -100,6 +104,14 @@ jobs:
       - name: Warm the PostgreSQL pools
         if: inputs.repeat_pinned || inputs.warm_pool
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-pool.yml" >> "$GITHUB_ENV"
+      - name: Verify automatic statement preparation on each runtime connection
+        if: inputs.prepared
+        run: |
+          if [[ "${{ inputs.local_socket && (inputs.repeat_pinned || inputs.warm_pool) }}" != "true" ]]; then
+            echo "Prepared pilot needs local_socket and a warm pool"
+            exit 1
+          fi
+          echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-prepared.yml" >> "$GITHUB_ENV"
       - name: Enable buffered PostgreSQL profile
         if: inputs.repeat_pinned || inputs.buffer_wal
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-wal.yml" >> "$GITHUB_ENV"
