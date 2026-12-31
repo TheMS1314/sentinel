@@ -220,6 +220,11 @@ def _yield_until(due):
 def _paired_clock(sender, cpu, backup, *args):
     # Independent Linux timer wakeups share one admission decision and pipe.
     # The backup sleeps through normal dispatch and never retries a drop.
+    # A descheduled Python thread can otherwise retain the GIL across
+    # much of a 10 ms tick. This process runs only the two clock threads.
+    import sys
+
+    sys.setswitchinterval(0.0005)
     lock = Lock()
     schedule = _Schedule(*args)
 

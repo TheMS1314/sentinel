@@ -9,7 +9,14 @@ from app.loadtest.http_authorization import PROFILES, meets_target
 
 
 def inspect_trial(
-    data, *, slots=8, socket=False, x86=False, sync_writes=False, preallocate_wal=False
+    data,
+    *,
+    slots=8,
+    socket=False,
+    x86=False,
+    sync_writes=False,
+    normal_intervals=False,
+    preallocate_wal=False,
 ):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
@@ -19,6 +26,13 @@ def inspect_trial(
             errors.append(name)
 
     try:
+        cadence = [30, 15] if normal_intervals else [1, 1]
+        if normal_intervals or "background_intervals" in data:
+            check(
+                data.get("background_intervals")
+                == {"backend1": cadence, "backend2": cadence},
+                "background intervals",
+            )
         if x86:
             check(data.get("architecture") == "x86_64", "architecture")
         check(UUID(data["run_id"], version=4).hex == data["run_id"], "run ID")
@@ -135,6 +149,7 @@ def evaluate(
     socket=False,
     x86=False,
     sync_writes=False,
+    normal_intervals=False,
     preallocate_wal=False,
 ):
     if slots not in (8, 24):
@@ -150,6 +165,7 @@ def evaluate(
                 x86=x86,
                 sync_writes=sync_writes,
                 preallocate_wal=preallocate_wal,
+                normal_intervals=normal_intervals,
             )
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
@@ -164,6 +180,7 @@ def evaluate(
         require_x86=x86,
         sync_writes=sync_writes,
         preallocate_wal=preallocate_wal,
+        normal_intervals=normal_intervals,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -172,6 +189,7 @@ def evaluate(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--normal-intervals", action="store_true")
     parser.add_argument("--preallocate-wal", action="store_true")
     parser.add_argument("--sync-writes", action="store_true")
     parser.add_argument("--socket", action="store_true")
@@ -187,6 +205,7 @@ def main():
                 for files in (args.local, args.hosted)
             ),
             slots=args.slots,
+            normal_intervals=args.normal_intervals,
             socket=args.socket,
             x86=args.x86,
             sync_writes=args.sync_writes,

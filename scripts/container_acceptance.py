@@ -171,11 +171,17 @@ if pilot:
     destination = ROOT / "artifacts" / "http-pilot.json"
     destination.parent.mkdir(exist_ok=True)
 
+    intervals = http_authorization.background_intervals(compose)
     affinity = http_authorization.replica_affinity(compose)
     database = {"before": http_authorization.database_profile(compose)}
 
     def checkpoint(data):
-        data = dict(data, replica_affinity=affinity, database=database)
+        data = dict(
+            data,
+            replica_affinity=affinity,
+            database=database,
+            background_intervals=intervals,
+        )
         tmp = destination.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n")
         tmp.replace(destination)

@@ -146,3 +146,15 @@ def test_large_wal_segments_must_match_across_hosts_and_snapshots():
     assert not evaluate(trials[:2], trials[2:])["passed"]
     del trials[0]["database"]["before"]["wal_segment_size"]
     assert not evaluate(trials[:2], trials[2:], preallocate_wal=True)["passed"]
+
+
+def test_normal_intervals_must_be_observed_on_both_replicas():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        trial["background_intervals"] = {"backend1": [30, 15], "backend2": [30, 15]}
+    assert evaluate(trials[:2], trials[2:], normal_intervals=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    trials[-1]["background_intervals"]["backend2"] = [1, 1]
+    assert not evaluate(trials[:2], trials[2:], normal_intervals=True)["passed"]
+    del trials[-1]["background_intervals"]
+    assert not evaluate(trials[:2], trials[2:], normal_intervals=True)["passed"]

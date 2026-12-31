@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      normal_intervals:
+        description: Use application defaults for finance monitoring and provider polling
+        type: boolean
+        default: false
       preallocate_wal:
         description: Initialize the disposable database with 512 MiB WAL segments
         type: boolean
@@ -69,6 +73,9 @@ jobs:
       - name: Record host architecture and trial in the job summary
         run: |
           echo "Trial ${{ matrix.trial }} on $(uname -m) with $(nproc) logical CPUs at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore normal background intervals
+        if: inputs.normal_intervals
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-cadence.yml" >> "$GITHUB_ENV"
       - name: Enable separate CPU affinity for each backend
         if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
