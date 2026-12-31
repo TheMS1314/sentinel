@@ -1,0 +1,12 @@
+# Optional HTTP pilot overlay, after http-socket and http-pool.
+# Keep migration tooling on psycopg2. Only runtime sessions prepare statements.
+services:
+  backend1: &prepared
+    build:
+      context: ./backend
+      args:
+        PILOT_PREPARED: "1"
+    environment:
+      SENTINEL_DATABASE_URL: postgresql+psycopg://sentinel_runtime:${SENTINEL_RUNTIME_DB_PASSWORD}@/sentinel?host=/var/run/postgresql&application_name=sentinel_prepared
+      SENTINEL_VERIFY_PREPARED: "1"
+  backend2: *prepared

@@ -55,10 +55,22 @@ def warm_database_pool(engine):
     count = integer(
         "SENTINEL_DB_WARM_CONNECTIONS", 0, minimum=0, maximum=engine.pool.size()
     )
+    verify = integer("SENTINEL_VERIFY_PREPARED", 0, minimum=0, maximum=1)
+    if verify and (not count or engine.dialect.driver != "psycopg"):
+        raise RuntimeError("Prepared pilot requires warm psycopg 3 connections")
     with ExitStack() as stack:
         for _ in range(count):
             connection = stack.enter_context(engine.connect())
             connection.exec_driver_sql("SELECT 1").scalar_one()
+            if verify:
+                # The driver prepares on the sixth execution by default.
+                for _ in range(6):
+                    connection.exec_driver_sql("SELECT 1").scalar_one()
+                if not connection.exec_driver_sql(
+                    "SELECT EXISTS (SELECT FROM pg_prepared_statements "
+                    "WHERE statement = 'SELECT 1' AND generic_plans > 1)"
+                ).scalar_one():
+                    raise RuntimeError("Prepared statement reuse not observed")
 
 
 def deployment_dispatch_paused():

@@ -468,8 +468,12 @@ def bind_database_scope(session, transaction, connection):
             "agents": list(principal.agent_ids),
         }
     )
+    # Extended-query protocol cannot bind parameters in a SET statement.
+    # set_config(..., true) has identical transaction-local lifetime.
     connection.execute(
-        text("SET LOCAL sentinel.scope = :scope"),
+        text("SELECT set_config('sentinel.scope', :scope, true)")
+        if connection.dialect.driver == "psycopg"
+        else text("SET LOCAL sentinel.scope = :scope"),
         {"scope": json.dumps(context)},
     )
 

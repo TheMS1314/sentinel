@@ -16,6 +16,7 @@ def inspect_trial(
     socket=False,
     x86=False,
     sync_writes=False,
+    prepared=False,
     distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
@@ -72,6 +73,10 @@ def inspect_trial(
         )
         for point in ("before", "after"):
             db = data["database"][point]
+            check(
+                db.get("prepared_clients", 0) == (20 if prepared else 0),
+                point + " prepared clients",
+            )
             method = db.get("wal_sync_method", "fdatasync")
             check(
                 method == ("open_datasync" if sync_writes else "fdatasync"),
@@ -161,6 +166,7 @@ def evaluate(
     socket=False,
     x86=False,
     sync_writes=False,
+    prepared=False,
     distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
@@ -180,6 +186,7 @@ def evaluate(
                 preallocate_wal=preallocate_wal,
                 normal_intervals=normal_intervals,
                 distinct_cores=distinct_cores,
+                prepared=prepared,
             )
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
@@ -196,6 +203,7 @@ def evaluate(
         preallocate_wal=preallocate_wal,
         normal_intervals=normal_intervals,
         distinct_cores=distinct_cores,
+        prepared=prepared,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -205,6 +213,7 @@ def evaluate(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--distinct-cores", action="store_true")
+    parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--normal-intervals", action="store_true")
     parser.add_argument("--preallocate-wal", action="store_true")
     parser.add_argument("--sync-writes", action="store_true")
@@ -221,6 +230,7 @@ def main():
                 for files in (args.local, args.hosted)
             ),
             slots=args.slots,
+            prepared=args.prepared,
             distinct_cores=args.distinct_cores,
             normal_intervals=args.normal_intervals,
             socket=args.socket,
