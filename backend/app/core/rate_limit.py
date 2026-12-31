@@ -69,6 +69,13 @@ rate_limiter = SlidingWindowRateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_S
 
 
 async def enforce_rate_limit(request: Request):
+    if os.environ.get("RATE_LIMIT_BACKEND") == "redis":
+        return await asyncio.to_thread(check_quota, request)
+    check_quota(request)
+
+
+def check_quota(request: Request):
+    """Run synchronously in the authenticated request worker."""
     principal = getattr(request.state, "principal", None)
     key = (
         principal.subject
@@ -105,7 +112,7 @@ async def enforce_rate_limit(request: Request):
             return retry == 0, retry
 
         try:
-            allowed, retry_after = await asyncio.to_thread(check_shared)
+            allowed, retry_after = check_shared()
         except Exception:
             raise HTTPException(503, "Rate-limit backend unavailable") from None
     else:

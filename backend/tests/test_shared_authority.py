@@ -484,3 +484,48 @@ def test_only_expiring_credentials_need_a_clock_read(db):
         assert locked_authority(db, "shared-admin") is None
         with pytest.raises(HTTPException):
             authenticate(KEY)
+
+
+def test_http_evaluation_checks_quota_once_after_auth_before_validation(
+    db, monkeypatch
+):
+    import hashlib
+    from app.core import rate_limit
+
+    calls = []
+
+    class Quota:
+        def eval(self, script, count, key, *args):
+            calls.append(key)
+            if len(calls) == 3:
+                raise TimeoutError
+            return 0 if len(calls) == 1 else 7
+
+    monkeypatch.setenv("RATE_LIMIT_BACKEND", "redis")
+    monkeypatch.setattr(rate_limit, "shared_client", lambda url: Quota())
+    client = TestClient(app)
+    url = "/transactions/evaluate"
+    assert client.post(url, json={}).status_code == 401
+    assert not calls
+    headers = {"X-API-Key": KEY}
+    assert client.post(url, json={}, headers=headers).status_code == 422
+    assert len(calls) == 1
+    limited = client.post(url, json={}, headers=headers)
+    assert limited.status_code == 429 and limited.headers["Retry-After"] == "7"
+    assert client.post(url, json={}, headers=headers).status_code == 503
+    assert calls == ["sentinel:rate:" + hashlib.sha256(b"shared-admin").hexdigest()] * 3
+
+
+def test_locked_authority_reads_current_values_with_cached_credential(db):
+    from app.core.auth import locked_authority
+    from sqlalchemy import update
+
+    old = db.get(ServiceCredential, "shared-admin")
+    db.execute(
+        update(ServiceCredential)
+        .where(ServiceCredential.subject == old.subject)
+        .values(active=False)
+        .execution_options(synchronize_session=False)
+    )
+    assert old.active
+    assert locked_authority(db, old.subject) is None

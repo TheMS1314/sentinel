@@ -48,7 +48,7 @@ from app.core.auth import (
     assert_current_principal,
     digest,
 )
-from app.core.rate_limit import enforce_rate_limit
+from app.core.rate_limit import enforce_rate_limit, check_quota
 from app.core.logging_middleware import StructuredLoggingMiddleware
 from app.core.locking import agent_transaction
 from app.core.audit_logger import AuditLogger
@@ -888,10 +888,18 @@ def transactions_summary(
     return {"total": total, "by_verdict": by_verdict}
 
 
-@secured.post("/transactions/evaluate")
+def evaluation_principal(request: Request) -> Principal:
+    # One sync dependency keeps auth before quota and quota before body
+    # validation. No DB connection remains checked out during the Redis call.
+    principal = require_api_key(request)
+    check_quota(request)
+    return principal
+
+
+@app.post("/transactions/evaluate")
 def evaluate_transaction(
     body: TransactionIn,
-    principal: Principal = Depends(require_api_key),
+    principal: Principal = Depends(evaluation_principal),
 ):
     principal.require("admin", "owner", "agent")
     # Keep session setup, evaluation and cleanup in one sync worker.
