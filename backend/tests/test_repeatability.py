@@ -158,3 +158,20 @@ def test_normal_intervals_must_be_observed_on_both_replicas():
     assert not evaluate(trials[:2], trials[2:], normal_intervals=True)["passed"]
     del trials[-1]["background_intervals"]
     assert not evaluate(trials[:2], trials[2:], normal_intervals=True)["passed"]
+
+
+def test_distinct_core_gate_checks_siblings_and_timer_overlap():
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        trial["replica_affinity"].update(
+            topology={"0": [0, 0], "1": [0, 1], "2": [0, 0], "3": [0, 1]},
+            allowed_cpus={"backend1": [0], "backend2": [1]},
+        )
+        trial["clock_cpus"] = [3, 2]
+    assert evaluate(trials[:2], trials[2:], distinct_cores=True)["passed"]
+    assert not evaluate(trials[:2], trials[2:])["passed"]
+    trials[0]["clock_cpus"] = [3, 1]
+    assert not evaluate(trials[:2], trials[2:], distinct_cores=True)["passed"]
+    trials[0]["clock_cpus"] = [3, 2]
+    trials[0]["replica_affinity"]["topology"]["1"] = [0, 0]
+    assert not evaluate(trials[:2], trials[2:], distinct_cores=True)["passed"]

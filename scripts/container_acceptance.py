@@ -173,6 +173,17 @@ if pilot:
 
     intervals = http_authorization.background_intervals(compose)
     affinity = http_authorization.replica_affinity(compose)
+    if os.getenv("SENTINEL_PILOT_DISTINCT_CORES") == "1":
+        from app.loadtest.placement import topology, replicas
+
+        mapping = topology()
+        first, second = replicas(mapping)
+        if (
+            affinity["allowed_cpus"] != {"backend1": [first], "backend2": [second]}
+            or not affinity["pinned"]
+        ):
+            raise SystemExit("Expected separate API cores")
+        affinity["topology"] = mapping
     database = {"before": http_authorization.database_profile(compose)}
 
     def checkpoint(data):

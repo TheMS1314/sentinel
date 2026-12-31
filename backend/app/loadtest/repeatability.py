@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+from app.loadtest.placement import replicas
 from app.loadtest.http_authorization import PROFILES, meets_target
 
 
@@ -15,6 +16,7 @@ def inspect_trial(
     socket=False,
     x86=False,
     sync_writes=False,
+    distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
 ):
@@ -47,9 +49,19 @@ def inspect_trial(
             "transport",
         )
         affinity = data["replica_affinity"]
+        check(("topology" in affinity) == distinct_cores, "core profile")
+        first, second = replicas(affinity["topology"]) if distinct_cores else (0, 2)
+        if distinct_cores:
+            check(
+                all(
+                    str(cpu) in affinity["topology"] and cpu not in (first, second)
+                    for cpu in data["clock_cpus"]
+                ),
+                "clock placement",
+            )
         check(
             affinity["pinned"] is True
-            and affinity["allowed_cpus"] == {"backend1": [0], "backend2": [2]},
+            and affinity["allowed_cpus"] == {"backend1": [first], "backend2": [second]},
             "placement",
         )
         cpus = data["clock_cpus"]
@@ -149,6 +161,7 @@ def evaluate(
     socket=False,
     x86=False,
     sync_writes=False,
+    distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
 ):
@@ -166,6 +179,7 @@ def evaluate(
                 sync_writes=sync_writes,
                 preallocate_wal=preallocate_wal,
                 normal_intervals=normal_intervals,
+                distinct_cores=distinct_cores,
             )
             rid = data.get("run_id") if isinstance(data, dict) else None
             if isinstance(rid, str):
@@ -181,6 +195,7 @@ def evaluate(
         sync_writes=sync_writes,
         preallocate_wal=preallocate_wal,
         normal_intervals=normal_intervals,
+        distinct_cores=distinct_cores,
         passed=sufficient and all(not r["errors"] for r in results),
         sufficient_trials=sufficient,
         trials=results,
@@ -189,6 +204,7 @@ def evaluate(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--distinct-cores", action="store_true")
     parser.add_argument("--normal-intervals", action="store_true")
     parser.add_argument("--preallocate-wal", action="store_true")
     parser.add_argument("--sync-writes", action="store_true")
@@ -205,6 +221,7 @@ def main():
                 for files in (args.local, args.hosted)
             ),
             slots=args.slots,
+            distinct_cores=args.distinct_cores,
             normal_intervals=args.normal_intervals,
             socket=args.socket,
             x86=args.x86,
