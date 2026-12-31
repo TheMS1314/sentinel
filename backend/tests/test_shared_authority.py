@@ -529,3 +529,62 @@ def test_locked_authority_reads_current_values_with_cached_credential(db):
     )
     assert old.active
     assert locked_authority(db, old.subject) is None
+
+
+def test_credential_reads_preserve_caller_transaction(db):
+    from app.core.auth import principal_for_fingerprint, digest
+
+    credential = db.get(ServiceCredential, "shared-admin")
+    credential.active = False
+    db.flush()
+    current = db.get_transaction()
+    assert principal_for_fingerprint(digest(KEY), db) is None
+    assert principal_for_subject("shared-admin", db) is None
+    assert db.get_transaction() is current and current.is_active
+    db.rollback()
+    assert authenticate(KEY).subject == "shared-admin"
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL plan cache")
+def test_authentication_preserves_prepared_plans_and_resets_scope(db, monkeypatch):
+    pytest.importorskip("psycopg")
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from app.core import auth
+
+    pool = create_engine(
+        engine.url.set(drivername="postgresql+psycopg"),
+        pool_size=1,
+        max_overflow=0,
+        connect_args={"prepare_threshold": 1},
+    )
+    sessions = sessionmaker(bind=pool, class_=SessionLocal.class_)
+    monkeypatch.setattr(auth, "SessionLocal", sessions)
+    scope = text("SELECT current_setting('sentinel.scope',true)")
+    try:
+        for i in range(6):
+            assert authenticate(KEY).subject == "shared-admin"
+            assert principal_for_subject("shared-admin").role == "admin"
+            reader = auth.Principal("tester", "owner", f"tenant-{i}")
+            with sessions(info={"reader": reader}) as session, session.begin():
+                assert json.loads(session.scalar(scope))["owner"] == reader.owner_id
+            with pool.begin() as conn:
+                assert not conn.scalar(scope)
+        with pool.begin() as conn:
+            assert (
+                conn.scalar(
+                    text("""
+                SELECT count(*) FROM pg_prepared_statements
+                WHERE statement LIKE 'SELECT %FROM service_credentials%'
+                AND generic_plans + custom_plans >= 4
+            """)
+                )
+                >= 2
+            )
+        db.get(ServiceCredential, "shared-admin").active = False
+        db.commit()
+        with pytest.raises(HTTPException) as exc:
+            authenticate(KEY)
+        assert exc.value.status_code == 401
+    finally:
+        pool.dispose()
