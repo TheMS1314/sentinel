@@ -1,6 +1,6 @@
 """Read one consistent ledger snapshot for both interactive and scheduled checks."""
 
-from sqlalchemy import func, case
+from sqlalchemy import func, case, select, bindparam
 from app.models.db import (
     LedgerTransfer as Entry,
     PaymentRecord as Payment,
@@ -25,10 +25,11 @@ def posting(account):
     )
 
 
-def positions(db, ids):
+def _position_query():
+    ids = bindparam("position_ids", expanding=True)
     # Aggregate independently so joining statement lines never multiplies transfers.
     journal = (
-        db.query(
+        select(
             Entry.request_id,
             *(posting(a).label(a) for a in ACCOUNTS),
             func.min(case((Entry.debit == "captured", Entry.created_at))).label(
@@ -40,7 +41,7 @@ def positions(db, ids):
         .subquery()
     )
     lines = (
-        db.query(
+        select(
             Line.request_id,
             func.max(Line.refunded_paise).label("refund"),
             func.count(Line.line_id).label("matched"),
@@ -50,7 +51,7 @@ def positions(db, ids):
         .subquery()
     )
     rows = (
-        db.query(
+        select(
             Payment.request_id,
             Payment.state,
             Payment.amount_paise,
@@ -76,7 +77,15 @@ def positions(db, ids):
         .filter(Payment.request_id.in_(ids))
         .order_by(Payment.request_id)
     )
-    for row in rows:
+    return rows
+
+
+# Build the aggregate graph once, binding each page against its own snapshot.
+_POSITIONS = _position_query()
+
+
+def positions(db, ids):
+    for row in db.execute(_POSITIONS, {"position_ids": list(ids)}):
         yield _report(row), row.captured_at
 
 

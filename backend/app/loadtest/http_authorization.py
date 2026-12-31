@@ -32,6 +32,18 @@ WHERE starts_with(t.request_id, :'prefix');
 """
 
 
+def background_intervals(compose):
+    probe = (
+        "import json, os; print(json.dumps(["
+        "int(os.getenv('SENTINEL_MONITOR_INTERVAL_SECONDS','30')), "
+        "int(os.getenv('SENTINEL_PROVIDER_POLL_SECONDS','15'))]))"
+    )
+    return {
+        replica: json.loads(compose("exec", "-T", replica, "python", "-c", probe))
+        for replica in ("backend1", "backend2")
+    }
+
+
 def replica_affinity(compose):
     """Record the server process mask, not that of the docker exec probe."""
     probe = (

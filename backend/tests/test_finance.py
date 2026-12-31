@@ -311,14 +311,33 @@ def test_capture_event_requires_dispatch_and_posts_once(account, monkeypatch):
     assert c.post(path, content=raw, headers=headers).status_code == 409
     pay.state = "created"
     db.commit()
+    rejected = raw.replace(b'"entity": {', b'"entity": {"captured": false, ')
+    assert rejected != raw
+    bad = dict(headers)
+    bad["X-Razorpay-Signature"] = hmac.digest(b"unit-test", rejected, "sha256").hex()
+    assert c.post(path, content=rejected, headers=bad).status_code == 422
+    assert c.post(path, content=raw + b" ", headers=headers).status_code == 401
     for status in ["recorded", "duplicate"]:
         assert c.post(path, content=raw, headers=headers).json()["status"] == status
     assert report(c, pay)["balances"]["captured"] == 2929
     assert db.query(LedgerTransfer).filter_by(request_id=pay.request_id).count() == 2
 
 
+@pytest.fixture
+def single_scan_page(account, monkeypatch):
+    # These tests assert global scan completion in one tick. Earlier modules
+    # can leave more than PAGE_SIZE payments in the shared test database.
+    from app.core import finance_scan
+    from app.models.db import FinanceScan
+
+    db, _, _ = account
+    db.query(FinanceScan).delete()
+    db.commit()
+    monkeypatch.setattr(finance_scan, "PAGE_SIZE", db.query(PaymentRecord).count())
+
+
 def test_overdue_statement_deduplicates_and_requires_human_resolution(
-    account, monkeypatch
+    account, monkeypatch, single_scan_page
 ):
     from app.core import finance_scan
     from app.models.db import AlertDelivery
@@ -365,7 +384,9 @@ def test_overdue_statement_deduplicates_and_requires_human_resolution(
     assert report(c, pay)["balances"]["captured"] == 2929
 
 
-def test_scan_rolls_back_alert_and_progress_together(account, monkeypatch):
+def test_scan_rolls_back_alert_and_progress_together(
+    account, monkeypatch, single_scan_page
+):
     from app.core import finance_scan
     from app.models.db import FinanceScan
 
@@ -446,7 +467,7 @@ def delivery(db, pay):
     )
 
 
-def test_receipt_is_independent_and_clears_only_delivery(account):
+def test_receipt_is_independent_and_clears_only_delivery(account, single_scan_page):
     from app.models.db import FinanceScan
     from app.core.finance_scan import scan
 
@@ -536,7 +557,7 @@ def test_unbound_and_uncaptured_receipts_rejected(account):
     assert TestClient(app).post(API + "/receipts", json=body).status_code == 401
 
 
-def test_receipt_disagreement_surfaces_in_audit_and_monitor(account):
+def test_receipt_disagreement_surfaces_in_audit_and_monitor(account, single_scan_page):
     from app.core.finance_scan import scan
     from app.models.db import DeliveryReceipt, FinanceScan
 

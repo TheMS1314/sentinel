@@ -1,0 +1,7 @@
+# Restore normal service intervals instead of the CI fault-detection cadence.
+services:
+  backend1: &normal_intervals
+    environment:
+      SENTINEL_MONITOR_INTERVAL_SECONDS: '30'
+      SENTINEL_PROVIDER_POLL_SECONDS: '15'
+  backend2: *normal_intervals

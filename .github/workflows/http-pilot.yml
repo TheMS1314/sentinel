@@ -2,6 +2,14 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      distinct_cores:
+        description: Pin APIs to distinct reported cores in the repeated profile
+        type: boolean
+        default: false
+      normal_intervals:
+        description: Use application defaults for finance monitoring and provider polling
+        type: boolean
+        default: false
       preallocate_wal:
         description: Initialize the disposable database with 512 MiB WAL segments
         type: boolean
@@ -69,6 +77,17 @@ jobs:
       - name: Record host architecture and trial in the job summary
         run: |
           echo "Trial ${{ matrix.trial }} on $(uname -m) with $(nproc) logical CPUs at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore normal background intervals
+        if: inputs.normal_intervals
+        run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-cadence.yml" >> "$GITHUB_ENV"
+      - name: Resolve distinct cores for the paired clocks and pinned replicas
+        if: inputs.distinct_cores
+        run: |
+          if [[ "${{ inputs.repeat_pinned }}" != "true" ]]; then
+            echo "Select repeat_pinned for the distinct core experiment"
+            exit 1
+          fi
+          python backend/app/loadtest/placement.py >> "$GITHUB_ENV"
       - name: Enable separate CPU affinity for each backend
         if: inputs.repeat_pinned || inputs.pin_replicas
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-affinity.yml" >> "$GITHUB_ENV"
