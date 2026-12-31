@@ -156,9 +156,16 @@ def locked_authority(db, subject):
     return _current_principal(db, row)
 
 
+def _authority_read(db):
+    # Close standalone reads successfully. An implicit ROLLBACK on session
+    # close clears psycopg 3's prepared statements on the pooled connection.
+    # Never commit or close a caller-owned transaction.
+    return SessionLocal.begin() if db is None else nullcontext(db)
+
+
 def principal_for_subject(subject, db=None):
     if database_authority():
-        with SessionLocal() if db is None else nullcontext(db) as session:
+        with _authority_read(db) as session:
             row = session.get(ServiceCredential, subject)
             return _current_principal(session, row)
     item = next((r for r in credentials() if r["subject"] == subject), None)
@@ -176,7 +183,7 @@ def principal_for_subject(subject, db=None):
 
 def principal_for_fingerprint(fingerprint, db=None):
     if database_authority():
-        with SessionLocal() if db is None else nullcontext(db) as session:
+        with _authority_read(db) as session:
             row = session.execute(
                 _CREDENTIAL_BY_KEY, {"fingerprint": fingerprint}
             ).one_or_none()
