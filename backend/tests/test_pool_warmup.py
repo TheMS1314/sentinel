@@ -99,3 +99,22 @@ def test_extended_protocol_scope_is_bound_locally():
         "owner": reader.owner_id,
         "agents": ["a"],
     }
+
+
+@pytest.mark.parametrize("returned, expected", [("id", 1), (None, 0), ("other", None)])
+def test_claim_uses_returned_request_even_when_rowcount_is_unknown(returned, expected):
+    from unittest.mock import MagicMock
+    from app.core.orchestrator import _claim_payment
+
+    db = MagicMock()
+    db.bind.dialect.name = "postgresql"
+    result = db.execute.return_value
+    result.rowcount = -1
+    result.scalar_one_or_none.return_value = returned
+    payment = SimpleNamespace(request_id="id")
+    if expected is None:
+        with pytest.raises(RuntimeError, match="mismatch"):
+            _claim_payment(db, payment)
+    else:
+        assert _claim_payment(db, payment) == expected
+    result.scalar_one_or_none.assert_called_once_with()

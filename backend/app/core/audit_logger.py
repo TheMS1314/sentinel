@@ -150,29 +150,33 @@ _ASSESSMENT = (
     .returning(IntelligenceAssessment.request_id)
     .cte("assessment")
 )
-_RESERVATION = insert(PaymentRecord.__table__).from_select(
-    [
-        "request_id",
-        "state",
-        "amount_paise",
-        "budget_day",
-        "authorization_policy_id",
-        "authorizing_credential_version",
-        "authorized_merchant_version",
-        "updated_at",
-        "dispatch_expires_at",
-    ],
-    select(
-        _APPROVAL.c.request_id,
-        bindparam("payment_state"),
-        bindparam("reserved_paise"),
-        bindparam("day"),
-        _APPROVAL.c.policy_id,
-        bindparam("actor_version"),
-        bindparam("merchant_version"),
-        _APPROVAL.c.created_at,
-        _APPROVAL.c.created_at + bindparam("ttl", type_=Interval),
-    ).join(_ASSESSMENT, _ASSESSMENT.c.request_id == _APPROVAL.c.request_id),
+_RESERVATION = (
+    insert(PaymentRecord.__table__)
+    .from_select(
+        [
+            "request_id",
+            "state",
+            "amount_paise",
+            "budget_day",
+            "authorization_policy_id",
+            "authorizing_credential_version",
+            "authorized_merchant_version",
+            "updated_at",
+            "dispatch_expires_at",
+        ],
+        select(
+            _APPROVAL.c.request_id,
+            bindparam("payment_state"),
+            bindparam("reserved_paise"),
+            bindparam("day"),
+            _APPROVAL.c.policy_id,
+            bindparam("actor_version"),
+            bindparam("merchant_version"),
+            _APPROVAL.c.created_at,
+            _APPROVAL.c.created_at + bindparam("ttl", type_=Interval),
+        ).join(_ASSESSMENT, _ASSESSMENT.c.request_id == _APPROVAL.c.request_id),
+    )
+    .returning(PaymentRecord.request_id)
 )
 
 
@@ -362,7 +366,9 @@ class AuditLogger:
                     ttl=ttl,
                 ),
             )
-            if result.rowcount != 1:
+            # INSERT ... SELECT rowcount can be unknown on the extended
+            # protocol. Verify the durable identity, failing closed on mismatch.
+            if result.scalar_one_or_none() != request.request_id:
                 raise RuntimeError("Incomplete approval reservation")
             return
         self.db.add(
