@@ -1361,43 +1361,20 @@ async def provider_webhook(request: Request):
 def record_provider_event(raw, signature, event_id):
     with SessionLocal() as db:
         import hashlib
-        import hmac
+        from app.core.capture_event import InvalidEvent, signed_capture
         from app.models.db import ProviderEvent
 
-        secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "")
-        if len(raw) > 65536:
-            raise HTTPException(413, "Webhook too large")
-        import re
-
-        if (
-            not secret
-            or not re.fullmatch(r"[a-fA-F0-9]{64}", signature)
-            or not hmac.compare_digest(
-                hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest(), signature
-            )
-        ):
-            raise HTTPException(401, "Invalid webhook signature")
         try:
-            event = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
-            raise HTTPException(422, "Invalid webhook JSON") from None
-        if not isinstance(event, dict):
-            raise HTTPException(422, "Invalid webhook event")
+            entity = signed_capture(
+                raw, signature, os.environ.get("RAZORPAY_WEBHOOK_SECRET", "")
+            )
+        except InvalidEvent as exc:
+            raise HTTPException(exc.status, str(exc)) from None
         event_id = event_id or hashlib.sha256(raw).hexdigest()
         if len(event_id) > 128:
             raise HTTPException(422, "Invalid provider event ID")
-        if event.get("event") != "payment.captured":
+        if entity is None:
             return {"status": "ignored"}
-        try:
-            entity = event["payload"]["payment"]["entity"]
-            if (
-                not isinstance(entity, dict)
-                or type(entity.get("amount")) is not int
-                or not isinstance(entity.get("order_id"), str)
-            ):
-                raise ValueError("Invalid capture entity")
-        except (KeyError, TypeError, ValueError):
-            raise HTTPException(422, "Invalid capture entity") from None
         payment = (
             db.query(PaymentRecord)
             .filter_by(order_id=entity.get("order_id"))
