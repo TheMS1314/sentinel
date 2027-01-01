@@ -2,6 +2,10 @@ name: HTTP authorization pilot
 on:
   workflow_dispatch:
     inputs:
+      spread_checkpoints:
+        description: Spread PostgreSQL checkpoint writes over longer intervals (requires sync_writes)
+        type: boolean
+        default: false
       prepared:
         description: Exercise psycopg 3 automatic statement preparation on warm sockets
         type: boolean
@@ -129,6 +133,14 @@ jobs:
             echo 'Database on default Docker volume' >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "COMPOSE_FILE=$files" >> "$GITHUB_ENV"
+      - name: Spread checkpoint writes on the synchronous disk profile
+        if: inputs.spread_checkpoints
+        run: |
+          if [[ "${{ inputs.sync_writes }}" != "true" ]]; then
+            echo "Spread checkpoints requires sync_writes"
+            exit 1
+          fi
+          echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose.http-checkpoints.yml" >> "$GITHUB_ENV"
       - run: |
           mkdir -p artifacts/alert-certs
           openssl req -x509 -newkey rsa:2048 -nodes -keyout artifacts/alert-certs/server.key -out artifacts/alert-certs/server.crt -days 1 -subj '/CN=alerts' -addext 'subjectAltName=DNS:alerts'

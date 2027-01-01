@@ -1,0 +1,21 @@
+# Disposable PostgreSQL 16 pilot only. Apply after the synchronous WAL overlay.
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - wal_buffers=32MB
+      - -c
+      - wal_compression=lz4
+      - -c
+      - wal_sync_method=open_datasync
+      - -c
+      - track_wal_io_timing=on
+      - -c
+      - checkpoint_timeout=12min
+      - -c
+      - checkpoint_completion_target=0.95
+      - -c
+      - checkpoint_flush_after=128kB
