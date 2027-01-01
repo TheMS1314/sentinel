@@ -228,3 +228,16 @@ def test_spread_requires_consistent_settings_and_completed_checkpoint(change):
     assert not evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
     change(trials[-1]["database"]["after"])
     assert not evaluate(trials[:2], trials[2:], **options)["passed"]
+
+
+def test_sampling_and_clock_cpu_cannot_mask_a_capacity_miss():
+    data = pilot()
+    data["stages"]["burst"]["wait_trace"] = {}
+    assert "burst diagnostic sampling" in inspect_trial(data)
+    del data["stages"]["burst"]["wait_trace"]
+    data["replica_affinity"].update(
+        topology={str(i): [0, i] for i in range(4)}, driver_cpus=[0, 2, 3]
+    )
+    assert not inspect_trial(data, distinct_cores=True)
+    data["replica_affinity"]["driver_cpus"].append(1)
+    assert "driver placement" in inspect_trial(data, distinct_cores=True)

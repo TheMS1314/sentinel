@@ -1,6 +1,7 @@
 """Mixed HTTP workload for the disposable Compose acceptance stack only."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import platform
@@ -142,6 +143,7 @@ def run(
     isolated=False,
     warm_connection=None,
     client_slots=8,
+    observer=None,
 ):
     if (
         type(client_slots) is not int
@@ -247,15 +249,21 @@ def run(
                 bodies[index], timed_http(label, index) if timed_http else http
             )
 
-        metrics = measure(
-            offer,
-            rate=rate,
-            seconds=seconds,
-            workers=client_slots,
-            trace=trace,
-            isolated=isolated,
-            warm_connection=warm_connection,
-        )
+        monitor = observer if label == "burst" and trace else None
+        with monitor() if monitor else nullcontext() as samples:
+            metrics = measure(
+                offer,
+                rate=rate,
+                seconds=seconds,
+                workers=client_slots,
+                trace=trace,
+                isolated=isolated,
+                warm_connection=warm_connection,
+            )
+        if monitor:
+            from app.loadtest.wait_trace import summarize
+
+            metrics["wait_trace"] = summarize(samples, trace.start, started, rate)
         if trace:
             if trace.held or trace.events != metrics["dropped_saturated"]:
                 raise AssertionError("Slot trace disagrees with admission counts")

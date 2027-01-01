@@ -538,3 +538,79 @@ def test_restricted_history_plan_stops_at_limit_and_rechecks_scope(migration_dat
                 )
         finally:
             conn.exec_driver_sql(f"DEALLOCATE {statement}")
+
+
+def test_transaction_scope_rechecked_by_prepared_count(migration_database):
+    from app.models.db import PolicyRecord, TransactionRecord
+    from sqlalchemy.orm import Session
+    import json
+
+    url, engine = migration_database
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row security")
+    migrate(url, revision="0018_review_backlog")
+    with Session(engine) as db:
+        for agent in ("alice", "bob"):
+            db.add(
+                PolicyRecord(
+                    policy_id=agent,
+                    agent_id=agent,
+                    owner_human_id=agent,
+                    policy_json={},
+                )
+            )
+            db.add(
+                TransactionRecord(
+                    request_id=agent,
+                    agent_id=agent,
+                    merchant_name="Test",
+                    merchant_category="test",
+                    amount=1,
+                    requested_at_iso="2026-01-01T00:00:00+00:00",
+                    requested_at_hour=0,
+                    stated_intent="test",
+                )
+            )
+        db.commit()
+
+    for direction, revision in (
+        ("upgrade", "head"),
+        ("downgrade", "0018_review_backlog"),
+    ):
+        migrate(url, direction, revision)
+        role = "velocity_" + uuid.uuid4().hex
+        with engine.connect() as conn:
+            schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+            assert schema.startswith("migration_")
+            conn.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN NOBYPASSRLS")
+            conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+            conn.exec_driver_sql(f"GRANT SELECT ON transactions, policies TO {role}")
+            conn.exec_driver_sql(f"SET LOCAL ROLE {role}")
+            conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            conn.exec_driver_sql(
+                "PREPARE visible AS SELECT agent_id FROM transactions ORDER BY agent_id"
+            )
+            try:
+                for scope, expected in [
+                    ({}, []),
+                    ({"role": "service"}, ["alice", "bob"]),
+                    ({"role": "owner", "owner": "alice"}, ["alice"]),
+                    ({"role": "agent", "owner": "bob", "agents": ["bob"]}, ["bob"]),
+                    ({"role": "reviewer", "owner": "nobody"}, []),
+                    ({"role": "service"}, ["alice", "bob"]),
+                    ({}, []),
+                ]:
+                    conn.execute(
+                        sa.text("SELECT set_config('sentinel.scope',:scope,true)"),
+                        {"scope": json.dumps(scope)},
+                    )
+                    assert (
+                        conn.exec_driver_sql("EXECUTE visible").scalars().all()
+                        == expected
+                    )
+                plan = conn.exec_driver_sql("EXPLAIN EXECUTE visible").scalars().all()
+                assert any("InitPlan" in line for line in plan) == (
+                    direction == "upgrade"
+                )
+            finally:
+                conn.exec_driver_sql("DEALLOCATE visible")

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from app.schema_version import SCHEMA_REVISION
 from app.loadtest.paced import measure, percentiles
-from app.loadtest import http_authorization
+from app.loadtest import http_authorization, wait_trace
 from app.loadtest.http_connections import WorkerConnections
 from app.loadtest.http_timings import summarize_responses
 
@@ -204,6 +204,15 @@ if pilot:
     connections = (
         WorkerConnections() if os.getenv("SENTINEL_PILOT_KEEPALIVE") == "1" else None
     )
+    driver_mask = None
+    if isolated and os.getenv("SENTINEL_PILOT_DISTINCT_CORES") == "1":
+        # Keep driver threads off the primary clock CPU. The spawned clock
+        # sets its own masks, and the original topology is recorded above.
+        driver_mask = os.sched_getaffinity(0)
+        os.sched_setaffinity(
+            0, driver_mask - {int(os.environ["SENTINEL_LOAD_CLOCK_CPU"])}
+        )
+        affinity["driver_cpus"] = sorted(os.sched_getaffinity(0))
     try:
         result = http_authorization.run(
             http,
@@ -217,11 +226,16 @@ if pilot:
                 http, timing=(label, index, responses, connections)
             ),
             traces=traces,
+            observer=partial(wait_trace.observe, ROOT)
+            if os.getenv("SENTINEL_PILOT_TRACE") == "1"
+            else None,
             isolated=isolated,
             warm_connection=connections.warm if connections else None,
             client_slots=int(os.getenv("SENTINEL_PILOT_CLIENT_SLOTS", "8")),
         )
     finally:
+        if driver_mask is not None:
+            os.sched_setaffinity(0, driver_mask)
         if connections:
             connections.close()
     if isolated:
