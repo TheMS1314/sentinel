@@ -72,6 +72,14 @@ def inspect_trial(
             and all(type(c) is int and c >= 0 for c in cpus),
             "paired clock",
         )
+        if "driver_cpus" in affinity:
+            check(
+                distinct_cores
+                and len(cpus) == 2
+                and affinity["driver_cpus"]
+                == sorted(int(c) for c in affinity["topology"] if int(c) != cpus[0]),
+                "driver placement",
+            )
         for point in ("before", "after"):
             db = data["database"][point]
             check(
@@ -140,6 +148,7 @@ def inspect_trial(
             )
         for label, rate, seconds in PROFILES["pilot"]:
             stage = data["stages"][label]
+            check("wait_trace" not in stage, label + " diagnostic sampling")
             count = rate * seconds
             if slots == 24 or socket or x86:
                 peak = stage["saturation"]["peak_reserved"]

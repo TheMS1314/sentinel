@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0018_review_backlog"
+SCHEMA_REVISION = "0019_transaction_scope"

@@ -406,6 +406,8 @@ def measure(
         if remaining > 0:
             sleep(remaining)
         elapsed = perf_counter() - start
+    if trace:
+        trace.start = start
     if trace and isolated and any(trace.states):
         raise AssertionError("Isolated load clock leaked a worker slot")
     return dict(

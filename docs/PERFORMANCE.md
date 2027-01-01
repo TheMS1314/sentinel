@@ -217,7 +217,7 @@ The operations monitor and review dashboard count decisions where the original v
 ### Deploying revisions 0017 and 0018
 
 1. Drain API and background writers, take a verified backup and measure the available storage. The PostgreSQL migration holds a payment write lock while it backfills from the complete ledger and installs the trigger. Rehearse the migration with a representative restored database. Allow for the new table, its two indexes, the partial index on decisions, WAL and backup growth. Index creation also takes a write lock on decisions.
-2. Upgrade Alembic through `0018_review_backlog` using the schema owner. Reapply restricted runtime grants and deploy matching API and worker builds. SQLite advances the revision without adding the PostgreSQL table.
+2. Upgrade Alembic through `0019_transaction_scope` using the schema owner. Reapply restricted runtime grants and deploy matching API and worker builds. SQLite advances the revision without adding the PostgreSQL table.
 3. Run the [paused recovery check](RECOVERY.md). Resolve any `risk_history_mismatch` finding. Confirm startup validates the enabled trigger, row security and read-only runtime grants. Resume traffic only after reconciliation and rollout approval.
 4. For rollback, stop all writers first. Use the reviewed backup and recovery process. A schema downgrade to `0016_payment_exposure` removes the partial index, the projection and its maintenance objects. Pair that revision with the matching prior application and grants. Never run mixed writer versions.
 
@@ -314,3 +314,17 @@ Pass `--spread-checkpoints --sync-writes` to the repeatability gate, plus `--pre
 The HTTP pilot reports three nested authorization durations in milliseconds. `evaluation_totals` covers budget and attempt counts. `attempt_history` covers appending the attempt and reading behavioral history when needed, including conversion to immutable observations. `risk_score` covers scoring provisional approvals. These are wall times and include any descheduling. They overlap the enclosing authorization duration. The separate `agent_lock` duration includes the database call to acquire the advisory lock.
 
 For recurring payments, adjacent identical risk observations within one query can share a single immutable object. Every row still passes the timestamp check and contributes separately in its original order. When the first two eligible rows differ, the remaining rows use direct conversion. No history survives the request in a cache. There is no change to the history limit, scoring inputs, payment states or lock boundaries.
+
+### Transaction visibility and driver scheduling
+
+PostgreSQL revision `0019_transaction_scope` wraps the existing service role predicate on transactions in an uncorrelated SELECT. This lets PostgreSQL evaluate the transaction-local setting once per statement when counting partial velocity minutes. A prepared statement still checks the current role on every execution. The policy for scoped readers, the explicit write check and transaction locks are unchanged. Use the normal migration procedure above. Downgrading to 0018 restores the row-by-row expression.
+
+In paired, distinct-core trials the driver excludes the primary timer's logical CPU from the HTTP worker mask. The two spawned timer threads still pin themselves separately. The report records the driver's actual allowed CPUs. This does not reserve the core against database tasks, other processes, or sibling threads. Deadlines, reservation order and the eight-slot bound are unchanged.
+
+### Diagnostic burst sampling
+
+Select **trace_waits** in the manual HTTP workflow or set `SENTINEL_PILOT_TRACE=1` for the disposable launcher. Sampling is off by default. The repeatability gate rejects instrumented runs. Compare against fresh unsampled runs with the same settings. Sampling can itself perturb timing.
+
+One observer issues sequential autocommit queries to PostgreSQL 16 through a persistent Compose psql process about every 9 ms during the burst. Only aggregate active runtime session counts are returned. No statement text, transaction identifiers or payment data are sampled. Each `with_activity` value counts samples with at least one matching session. Categories can overlap across sessions. WAL includes WALWrite and WALSync events, including lightweight lock waits with those names. An active session with no wait event may be running or waiting to be scheduled.
+
+The driver joins samples after the stage by monotonic timestamps. The `before_drop` group covers the union of the eight arrival intervals before each missed scheduled tick (80 ms at 100/s). The `nearby_clean` group uses the first available eight-admission interval ending 16 ticks earlier, 16 later, 32 earlier or 32 later, excluding the pre-drop group. Overlapping windows are counted once per group. Samples spanning a boundary are excluded. Each group reports sample counts, observer wakeup delay and round-trip percentiles. The latter includes Compose and database time. Wakeup delay measures the observer thread only. Missing coverage, long stalls with no samples and selection by drop time limit attribution. These data alone cannot establish the cause of a particular drop.
