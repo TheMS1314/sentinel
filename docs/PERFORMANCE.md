@@ -308,3 +308,9 @@ On PostgreSQL 16, enable both `sync_writes` and `spread_checkpoints` in the HTTP
 The checkpoint profile increases the timeout from 5 to 12 minutes, targets 95% of the interval for writing dirty buffers and requests kernel writeback after 128 KiB. This can reduce repeated full-page images and large writeback bursts. The tradeoff is more WAL to replay after a crash. Size-triggered checkpoints remain enabled. Commits still require synchronous WAL writes, fsync and full-page protection.
 
 Pass `--spread-checkpoints --sync-writes` to the repeatability gate, plus `--preallocate-wal` if selected. Both snapshots must match the profile. Completed timed checkpoints and buffers written must increase with no statistics reset. Compare deltas in checkpoint sync time, WAL bytes, full-page images and WAL write time across trials. Checkpoint write time includes pacing sleeps. These aggregate counters cannot attribute an individual missed arrival to disk latency.
+
+### Work inside the agent lock
+
+The HTTP pilot reports three nested authorization durations in milliseconds. `evaluation_totals` covers budget and attempt counts. `attempt_history` covers appending the attempt and reading behavioral history when needed, including conversion to immutable observations. `risk_score` covers scoring provisional approvals. These are wall times and include any descheduling. They overlap the enclosing authorization duration. The separate `agent_lock` duration includes the database call to acquire the advisory lock.
+
+For recurring payments, adjacent identical risk observations within one query can share a single immutable object. Every row still passes the timestamp check and contributes separately in its original order. When the first two eligible rows differ, the remaining rows use direct conversion. No history survives the request in a cache. There is no change to the history limit, scoring inputs, payment states or lock boundaries.
