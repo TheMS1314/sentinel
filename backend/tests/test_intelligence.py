@@ -714,6 +714,8 @@ def test_profile_preserves_claim_and_commit_boundaries(db):
             == "APPROVE"
         )
     assert times["authorization"] >= times["authorization_commit"] > 0
+    for part in ("evaluation_totals", "attempt_history", "risk_score"):
+        assert 0 < times[part] <= times["authorization"]
     assert times["dispatch"] >= times["claim"] >= times["claim_commit"] > 0
     assert times["dispatch"] >= times["gateway"] + times["result_commit"]
     if engine.dialect.name == "postgresql":

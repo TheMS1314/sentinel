@@ -373,9 +373,10 @@ class SentinelOrchestrator:
                 if actor_id != "internal" or not request.raw_agent_goal.strip():
                     request.raw_agent_goal = policy.authorized_goal
                 identity_error = resolve_merchant(self.db, policy, request)
-                reserved, attempts, has_history = self.audit.evaluation_totals(
-                    request, policy
-                )
+                with phase("evaluation_totals"):
+                    reserved, attempts, has_history = self.audit.evaluation_totals(
+                        request, policy
+                    )
                 result = self.rule_engine.evaluate(
                     policy,
                     request,
@@ -415,18 +416,20 @@ class SentinelOrchestrator:
                     decision = result_to_decision(request, result)
                 # Rule evaluation uses exact financial and velocity totals.
                 # Only approvals need up to 200 behavioral observations.
-                history = self.audit.append_attempt(
-                    request,
-                    scenario_tag,
-                    actor_id,
-                    actor_version,
-                    read_history=decision.verdict == "APPROVE" and has_history,
-                )
-                if decision.verdict == "APPROVE":
-                    score = self.risk_scorer.evaluate(
-                        history,
+                with phase("attempt_history"):
+                    history = self.audit.append_attempt(
                         request,
+                        scenario_tag,
+                        actor_id,
+                        actor_version,
+                        read_history=decision.verdict == "APPROVE" and has_history,
                     )
+                if decision.verdict == "APPROVE":
+                    with phase("risk_score"):
+                        score = self.risk_scorer.evaluate(
+                            history,
+                            request,
+                        )
                     decision.risk_score = score.total
                     if score.is_high_risk:
                         decision.verdict = "HOLD"

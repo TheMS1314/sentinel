@@ -10,6 +10,9 @@ from app.loadtest.paced import percentiles
 PHASES = (
     "authorization",
     "agent_lock",
+    "evaluation_totals",
+    "attempt_history",
+    "risk_score",
     "authorization_commit",
     "dispatch",
     "claim",

@@ -233,6 +233,34 @@ class _ApprovedObservation(NamedTuple):
     is_approved_behavior = True
 
 
+def _observations(rows, timestamp):
+    # Keep every sample and check its own timestamp. Adjacent recurring
+    # payments can share immutable values within this one snapshot.
+    history = []
+    previous = None
+    rows = iter(rows)
+    for amount, hour, merchant, category, stamp in rows:
+        if utc_timestamp(stamp) > timestamp:
+            continue
+        key = (amount, hour, merchant, category)
+        if key == previous:
+            history.append(history[-1])
+            continue
+        history.append(
+            _ApprovedObservation(_RiskRequest(float(amount), hour, merchant, category))
+        )
+        if len(history) == 2:
+            # The first two eligible payments differ. Use the direct path
+            # for the remainder instead of comparing every distinct row.
+            return history + [
+                _ApprovedObservation(_RiskRequest(float(value), h, name, kind))
+                for value, h, name, kind, when in rows
+                if utc_timestamp(when) <= timestamp
+            ]
+        previous = key
+    return history
+
+
 _APPROVED_STATES = ("created", "mock", "captured")
 _RISK_HISTORY = (
     select(
@@ -594,11 +622,7 @@ class AuditLogger:
         if append is not None:
             params.update({"append_" + k: v for k, v in append.items()})
         rows = self.db.execute(statement, params)
-        return [
-            _ApprovedObservation(_RiskRequest(float(amount), hour, merchant, category))
-            for amount, hour, merchant, category, stamp in rows
-            if utc_timestamp(stamp) <= timestamp
-        ]
+        return _observations(rows, timestamp)
 
     def evaluation_context(self, request, policy):
         committed, count, has_history = self.evaluation_totals(request, policy)

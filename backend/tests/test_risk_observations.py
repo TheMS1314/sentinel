@@ -244,3 +244,41 @@ def test_recovery_detects_missing_extra_and_changed_history(session):
         {"id": ids[2]},
     )
     assert findings(session)[0]["risk_history_mismatch"] == baseline + 3
+
+
+@pytest.mark.parametrize("recurring", [True, False])
+def test_local_observation_reuse_preserves_scores_order_and_cutoff(recurring):
+    from decimal import Decimal
+    from app.core.audit_logger import _ApprovedObservation, _RiskRequest, _observations
+
+    base = (Decimal("12.34"), 14, "Market", "food")
+    changed = (Decimal("12.35"), 14, "Market", "food")
+    values = [
+        base,
+        base if recurring else changed,
+        base,
+        base,
+        changed,
+        (base[0], 13, "Market", "food"),
+        (base[0], 13, "market", "food"),
+        (base[0], 13, "market", "other"),
+    ] + [base] * 192
+    rows = [
+        (*v, (NOW - timedelta(seconds=i)).isoformat()) for i, v in enumerate(values)
+    ]
+    future = (*base, (NOW + timedelta(seconds=1)).isoformat())
+    rows.insert(1, future)
+    rows.append(future)
+    history = _observations(iter(rows), NOW)
+    expected = [
+        _ApprovedObservation(_RiskRequest(float(v), h, m, c)) for v, h, m, c in values
+    ]
+    assert history == expected
+    if recurring:
+        assert history[0] is history[1]
+        assert history[0] is not _observations(rows, NOW)[0]
+    scorer = RiskScorer()
+    probe = purchase("agent", amount=50)
+    assert scorer.evaluate(history, probe) == scorer.evaluate(expected, probe)
+    with pytest.raises(ValueError):
+        _observations(rows + [(*base, "invalid")], NOW)
