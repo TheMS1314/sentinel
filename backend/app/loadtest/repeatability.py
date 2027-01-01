@@ -20,6 +20,7 @@ def inspect_trial(
     distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
+    spread_checkpoints=False,
 ):
     """Return all failed criteria. Check the evidence independently of reported status."""
     errors = []
@@ -87,6 +88,17 @@ def inspect_trial(
                 == ("512MB" if preallocate_wal else "16MB"),
                 point + " WAL segment size",
             )
+            check(
+                (
+                    sync_writes
+                    and db.get("checkpoint_timeout") == "12min"
+                    and db.get("checkpoint_completion_target") == "0.95"
+                    and db.get("checkpoint_flush_after") == "128kB"
+                )
+                if spread_checkpoints
+                else db.get("checkpoint_timeout", "5min") == "5min",
+                point + " checkpoint profile",
+            )
             if sync_writes:
                 check(db.get("track_wal_io_timing") == "on", point + " WAL I/O timing")
             if socket:
@@ -110,6 +122,21 @@ def inspect_trial(
                 and db["wal_buffers"] == "32MB"
                 and db["wal_compression"] == "lz4",
                 point + " database profile",
+            )
+        if spread_checkpoints:
+            start, end = (
+                data["database"][k]["checkpoints"] for k in ("before", "after")
+            )
+            check(
+                bool(start["stats_reset"])
+                and start["stats_reset"] == end["stats_reset"]
+                and end["timed"] > start["timed"]
+                and end["buffers"] > start["buffers"]
+                and all(
+                    end[k] >= start[k] >= 0
+                    for k in ("requested", "sync_ms", "write_ms", "buffers", "timed")
+                ),
+                "checkpoint activity",
             )
         for label, rate, seconds in PROFILES["pilot"]:
             stage = data["stages"][label]
@@ -170,6 +197,7 @@ def evaluate(
     distinct_cores=False,
     normal_intervals=False,
     preallocate_wal=False,
+    spread_checkpoints=False,
 ):
     if slots not in (8, 24):
         raise ValueError("Unsupported slot limit")
@@ -183,6 +211,7 @@ def evaluate(
                 socket=socket,
                 x86=x86,
                 sync_writes=sync_writes,
+                spread_checkpoints=spread_checkpoints,
                 preallocate_wal=preallocate_wal,
                 normal_intervals=normal_intervals,
                 distinct_cores=distinct_cores,
@@ -201,6 +230,7 @@ def evaluate(
         require_x86=x86,
         sync_writes=sync_writes,
         preallocate_wal=preallocate_wal,
+        spread_checkpoints=spread_checkpoints,
         normal_intervals=normal_intervals,
         distinct_cores=distinct_cores,
         prepared=prepared,
@@ -215,6 +245,7 @@ def main():
     parser.add_argument("--distinct-cores", action="store_true")
     parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--normal-intervals", action="store_true")
+    parser.add_argument("--spread-checkpoints", action="store_true")
     parser.add_argument("--preallocate-wal", action="store_true")
     parser.add_argument("--sync-writes", action="store_true")
     parser.add_argument("--socket", action="store_true")
@@ -237,6 +268,7 @@ def main():
             x86=args.x86,
             sync_writes=args.sync_writes,
             preallocate_wal=args.preallocate_wal,
+            spread_checkpoints=args.spread_checkpoints,
         )
     except (OSError, ValueError):
         parser.error("Could not read a pilot JSON report")

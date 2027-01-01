@@ -188,3 +188,43 @@ def test_prepared_client_profile_cannot_mix_with_baseline():
     assert not evaluate(trials[:2], trials[2:], socket=True)["passed"]
     trials[1]["database"]["before"]["prepared_clients"] = 19
     assert not evaluate(trials[:2], trials[2:], prepared=True, socket=True)["passed"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.update(checkpoint_timeout="5min"),
+        lambda d: d.update(checkpoint_flush_after="512kB"),
+        lambda d: d.update(checkpoint_completion_target="0.9"),
+        lambda d: d["checkpoints"].update(timed=0),
+        lambda d: d["checkpoints"].update(buffers=0),
+        lambda d: d["checkpoints"].update(stats_reset="new"),
+        lambda d: d["checkpoints"].update(sync_ms=-1),
+        lambda d: d.pop("checkpoints"),
+    ],
+)
+def test_spread_requires_consistent_settings_and_completed_checkpoint(change):
+    trials = [pilot() for _ in range(4)]
+    for trial in trials:
+        for n, point in enumerate(("before", "after")):
+            trial["database"][point] = dict(
+                trial["database"][point],
+                wal_sync_method="open_datasync",
+                track_wal_io_timing="on",
+                checkpoint_timeout="12min",
+                checkpoint_completion_target="0.95",
+                checkpoint_flush_after="128kB",
+                checkpoints=dict(
+                    timed=n,
+                    requested=1,
+                    buffers=n * 500,
+                    write_ms=100 * n,
+                    sync_ms=5 * n,
+                    stats_reset="initial",
+                ),
+            )
+    options = dict(sync_writes=True, spread_checkpoints=True)
+    assert evaluate(trials[:2], trials[2:], **options)["passed"]
+    assert not evaluate(trials[:2], trials[2:], sync_writes=True)["passed"]
+    change(trials[-1]["database"]["after"])
+    assert not evaluate(trials[:2], trials[2:], **options)["passed"]

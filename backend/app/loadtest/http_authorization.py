@@ -397,6 +397,14 @@ def database_profile(compose):
             'fsync',current_setting('fsync'),
             'synchronous_commit',current_setting('synchronous_commit'),
             'full_page_writes',current_setting('full_page_writes'),
+            'checkpoint_timeout',current_setting('checkpoint_timeout'),
+            'checkpoint_completion_target',current_setting('checkpoint_completion_target'),
+            'checkpoint_flush_after',current_setting('checkpoint_flush_after'),
+            'checkpoints',(SELECT json_build_object(
+                'timed',checkpoints_timed,'requested',checkpoints_req,
+                'buffers',buffers_checkpoint,'write_ms',checkpoint_write_time,
+                'sync_ms',checkpoint_sync_time,'stats_reset',stats_reset
+            ) FROM pg_stat_bgwriter),
             'wal_segment_size',current_setting('wal_segment_size'),
             'wal_file',pg_walfile_name(pg_current_wal_insert_lsn()),
             'wal_sync_method',current_setting('wal_sync_method'),
