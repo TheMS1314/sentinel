@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0019_transaction_scope"
+SCHEMA_REVISION = "0020_payment_writes"

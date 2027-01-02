@@ -10,13 +10,49 @@ from time import perf_counter
 
 from app.loadtest.paced import percentiles
 
-# One autocommit statement per sample. Never collect SQL, IDs or client addresses.
-QUERY = b"""SELECT count(*),count(*) FILTER (WHERE wait_event IN ('WALWrite','WALSync')),
+# Only aggregate counts leave PostgreSQL. Resolve direct blockers (including
+# queue predecessors) only for lock waiters. A lock can clear between the
+# activity snapshot and pg_blocking_pids, so unmatched waits are expected.
+QUERY = b"""WITH runtime AS MATERIALIZED (
+ SELECT pid, state, wait_event_type, wait_event,
+        wait_event IN ('WALWrite','WALSync') AS wal,
+        state='active' AND query ~* '^[[:space:]]*(COMMIT|END)([[:space:]]+(WORK|TRANSACTION))?[[:space:]]*;?[[:space:]]*$' AS committing
+ FROM pg_stat_activity WHERE usename='sentinel_runtime'
+), direct AS MATERIALIZED (
+ SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS pid
+ FROM runtime WHERE state='active' AND wait_event_type='Lock'
+), blockers AS (
+ SELECT count(*) AS seen, count(*) FILTER (WHERE committing) AS committing,
+        count(*) FILTER (WHERE state='active' AND wal) AS wal,
+        count(*) FILTER (WHERE committing AND wal) AS commit_wal
+ FROM runtime JOIN direct USING (pid)
+)
+SELECT count(*), count(*) FILTER (WHERE wal),
  count(*) FILTER (WHERE wait_event_type='Lock'),
- count(*) FILTER (WHERE wait_event_type='LWLock' AND wait_event NOT IN ('WALWrite','WALSync')),
- count(*) FILTER (WHERE wait_event IS NULL)
- FROM pg_stat_activity WHERE usename='sentinel_runtime' AND state='active';\n"""
-FIELDS = ("active", "wal", "lock", "other_lwlock", "no_wait_event")
+ count(*) FILTER (WHERE wait_event_type='LWLock' AND NOT wal),
+ count(*) FILTER (WHERE wait_event IS NULL),
+ count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event='advisory'),
+ count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event='transactionid'),
+ count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event='tuple'),
+ count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event NOT IN ('advisory','transactionid','tuple')),
+ (SELECT seen FROM blockers), (SELECT committing FROM blockers),
+ (SELECT wal FROM blockers), (SELECT commit_wal FROM blockers)
+ FROM runtime WHERE state='active';\n"""
+FIELDS = (
+    "active",
+    "wal",
+    "lock",
+    "other_lwlock",
+    "no_wait_event",
+    "lock_advisory",
+    "lock_transactionid",
+    "lock_tuple",
+    "lock_other",
+    "blocker_seen",
+    "blocker_commit",
+    "blocker_wal",
+    "blocker_commit_wal",
+)
 
 
 def _collect(proc, stop, samples):

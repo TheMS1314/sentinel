@@ -614,3 +614,64 @@ def test_transaction_scope_rechecked_by_prepared_count(migration_database):
                 )
             finally:
                 conn.exec_driver_sql("DEALLOCATE visible")
+
+
+def test_payment_writes_roundtrip(migration_database):
+    from app.models.db import TransactionRecord, PaymentRecord
+
+    url, engine = migration_database
+
+    def indexes():
+        return {
+            i["name"]: i["column_names"]
+            for i in sa.inspect(engine).get_indexes("payments")
+        }
+
+    migrate(url, revision="0019_transaction_scope")
+    assert indexes()["ix_payments_state"] == ["state"]
+    upgrade(url)
+    assert "ix_payments_state" not in indexes()
+    assert indexes()["ix_payment_recovery"] == ["state", "updated_at"]
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as conn:
+            for day in ("01", "02"):
+                conn.execute(
+                    sa.insert(TransactionRecord).values(
+                        request_id=day,
+                        agent_id="agent" + day,
+                        merchant_name="shop",
+                        merchant_category="food",
+                        amount=1,
+                        requested_at_hour=0,
+                        requested_at_iso=f"2026-01-{day}T00:00:00+00:00",
+                        stated_intent="test",
+                    )
+                )
+            conn.execute(
+                sa.insert(PaymentRecord).values(request_id="01", amount_paise=100)
+            )
+
+            def exposure():
+                return conn.exec_driver_sql(
+                    "SELECT agent_id,budget_day,state,amount_paise FROM payment_exposure WHERE amount_paise > 0"
+                ).all()
+
+            assert exposure() == [("agent01", "2026-01-01", "pending", 100)]
+            with conn.begin_nested() as savepoint:
+                conn.exec_driver_sql(
+                    "UPDATE payments SET state='processing', budget_day='2026-01-03'"
+                )
+                assert exposure() == [("agent01", "2026-01-03", "processing", 100)]
+                conn.exec_driver_sql(
+                    "UPDATE payments SET request_id='02', budget_day=NULL"
+                )
+                assert exposure() == [("agent02", "2026-01-02", "processing", 100)]
+                conn.exec_driver_sql("DELETE FROM payments")
+                assert exposure() == []
+                savepoint.rollback()
+            assert exposure() == [("agent01", "2026-01-01", "pending", 100)]
+            conn.rollback()
+    migrate(url, "downgrade", "0019_transaction_scope")
+    assert indexes()["ix_payments_state"] == ["state"]
+    upgrade(url)
+    assert "ix_payments_state" not in indexes()
