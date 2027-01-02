@@ -721,6 +721,8 @@ def test_profile_preserves_claim_and_commit_boundaries(db):
     if engine.dialect.name == "postgresql":
         assert (
             times["agent_lock"] > 0
+            and times["agent_held"] >= times["authorization_commit"]
+            and times["agent_lock"] + times["agent_held"] <= times["authorization"]
             and times["guard_lock"] > 0
             and times["claim_lock"] > 0
         )

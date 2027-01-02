@@ -512,9 +512,9 @@ class ApprovalDelivery(Base):
     created_at = Column(DateTime, nullable=False, default=now_utc)
 
 
+from app.models.exposure_v3 import attempts_table
+from app.models.exposure_v3 import table as exposure_table
 from app.models.ledger_v1 import tables as ledger_tables
-from app.models.exposure_v1 import attempts_table
-from app.models.exposure_v2 import table as exposure_table
 from app.models.risk_observations_v1 import table as risk_observations_table
 
 _pg_metadata = Base.metadata if engine.dialect.name == "postgresql" else MetaData()

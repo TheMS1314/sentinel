@@ -23,9 +23,12 @@ def agent_transaction(db, agent_id, *, shared=False):
                 statement = _SHARED_LOCK if shared else _LOCK
                 with phase("guard_lock" if shared else "agent_lock"):
                     db.execute(statement, {"key": key})
-            yield
-            with phase("claim_commit" if shared else "authorization_commit"):
-                db.commit()
+            # Measure from acquisition response through commit acknowledgement.
+            # Keep the network guard's shared lock out of per-agent measurements.
+            with phase("agent_held") if postgres and not shared else nullcontext():
+                yield
+                with phase("claim_commit" if shared else "authorization_commit"):
+                    db.commit()
         except BaseException:
             db.rollback()
             raise

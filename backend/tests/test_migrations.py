@@ -675,3 +675,69 @@ def test_payment_writes_roundtrip(migration_database):
     assert indexes()["ix_payments_state"] == ["state"]
     upgrade(url)
     assert "ix_payments_state" not in indexes()
+
+
+def test_exposure_scope_rechecked_by_prepared_counts(migration_database):
+    import json
+
+    url, engine = migration_database
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row security")
+    migrate(url, revision="0020_payment_writes")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO payment_exposure (agent_id,budget_day,state,amount_paise) "
+            "VALUES ('alice','2026-01-01','pending',100)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO attempt_minutes (agent_id,minute,attempts) "
+            "VALUES ('alice','2026-01-01T00:00',1)"
+        )
+
+    for direction, revision in (
+        ("upgrade", "0021_exposure_scope"),
+        ("downgrade", "0020_payment_writes"),
+    ):
+        migrate(url, direction, revision)
+        role = "exposure_" + uuid.uuid4().hex
+        with engine.connect() as conn:
+            schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+            assert schema.startswith("migration_")
+            conn.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN NOBYPASSRLS")
+            conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+            conn.exec_driver_sql(
+                f"GRANT SELECT ON payment_exposure, attempt_minutes TO {role}"
+            )
+            conn.exec_driver_sql(f"SET LOCAL ROLE {role}")
+            conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            for table in ("payment_exposure", "attempt_minutes"):
+                conn.exec_driver_sql(
+                    f"PREPARE projected(text) AS SELECT count(*) FROM {table} "
+                    "WHERE agent_id = $1"
+                )
+                try:
+                    for scope in (
+                        {},
+                        {"role": "service"},
+                        {"role": "owner", "owner": "alice"},
+                        {"role": "reviewer", "owner": "alice"},
+                        {"role": "agent", "agents": ["alice"]},
+                        {"role": "service"},
+                        {},
+                    ):
+                        conn.execute(
+                            sa.text("SELECT set_config('sentinel.scope',:scope,true)"),
+                            {"scope": json.dumps(scope)},
+                        )
+                        visible = conn.exec_driver_sql(
+                            "EXECUTE projected('alice')"
+                        ).scalar_one()
+                        assert visible == int(scope.get("role") == "service")
+                    plan = conn.exec_driver_sql(
+                        "EXPLAIN EXECUTE projected('alice')"
+                    ).scalars()
+                    assert any("InitPlan" in line for line in plan) == (
+                        direction == "upgrade"
+                    )
+                finally:
+                    conn.exec_driver_sql("DEALLOCATE projected")

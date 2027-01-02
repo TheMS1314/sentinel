@@ -1,1 +1,1 @@
-SCHEMA_REVISION = "0020_payment_writes"
+SCHEMA_REVISION = "0021_exposure_scope"

@@ -35,6 +35,8 @@ def identifier(value: str):
 def utc_timestamp(value: str) -> datetime:
     try:
         ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if ts.tzinfo is timezone.utc:
+            return ts
         return (
             ts.replace(tzinfo=timezone.utc)
             if ts.tzinfo is None

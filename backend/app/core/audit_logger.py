@@ -16,6 +16,7 @@ from dataclasses import fields
 from typing import NamedTuple
 from sqlalchemy.orm import Session
 from sqlalchemy import (
+    Double,
     insert,
     JSON,
     Interval,
@@ -287,7 +288,9 @@ _RISK_HISTORY = (
 _observation = risk_observations.c
 _PROJECTED_RISK_HISTORY = (
     select(
-        _observation.amount,
+        # The behavioral scorer consumes floats. Convert only this read,
+        # keeping financial amounts and budget calculations exact.
+        _observation.amount.cast(Double),
         _observation.requested_at_hour,
         _observation.merchant_name,
         _observation.merchant_category,

@@ -13,8 +13,10 @@ from app.loadtest.paced import percentiles
 # Only aggregate counts leave PostgreSQL. Resolve direct blockers (including
 # queue predecessors) only for lock waiters. A lock can clear between the
 # activity snapshot and pg_blocking_pids, so unmatched waits are expected.
+# Measure idle age from the last state change at statement start, excluding
+# observer work. This measures a gap between calls, not time holding a lock.
 QUERY = b"""WITH runtime AS MATERIALIZED (
- SELECT pid, state, wait_event_type, wait_event,
+ SELECT pid, state, state_change, wait_event_type, wait_event,
         wait_event IN ('WALWrite','WALSync') AS wal,
         state='active' AND query ~* '^[[:space:]]*(COMMIT|END)([[:space:]]+(WORK|TRANSACTION))?[[:space:]]*;?[[:space:]]*$' AS committing
  FROM pg_stat_activity WHERE usename='sentinel_runtime'
@@ -24,7 +26,11 @@ QUERY = b"""WITH runtime AS MATERIALIZED (
 ), blockers AS (
  SELECT count(*) AS seen, count(*) FILTER (WHERE committing) AS committing,
         count(*) FILTER (WHERE state='active' AND wal) AS wal,
-        count(*) FILTER (WHERE committing AND wal) AS commit_wal
+        count(*) FILTER (WHERE committing AND wal) AS commit_wal,
+        count(*) FILTER (WHERE state='idle in transaction') AS idle_tx,
+        count(*) FILTER (WHERE state='idle in transaction'
+                         AND state_change <= statement_timestamp() - interval '5 milliseconds') AS idle_tx_5ms,
+        count(*) FILTER (WHERE state='active') AS active
  FROM runtime JOIN direct USING (pid)
 )
 SELECT count(*), count(*) FILTER (WHERE wal),
@@ -36,7 +42,9 @@ SELECT count(*), count(*) FILTER (WHERE wal),
  count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event='tuple'),
  count(*) FILTER (WHERE wait_event_type='Lock' AND wait_event NOT IN ('advisory','transactionid','tuple')),
  (SELECT seen FROM blockers), (SELECT committing FROM blockers),
- (SELECT wal FROM blockers), (SELECT commit_wal FROM blockers)
+ (SELECT wal FROM blockers), (SELECT commit_wal FROM blockers),
+ (SELECT idle_tx FROM blockers), (SELECT idle_tx_5ms FROM blockers),
+ (SELECT active FROM blockers)
  FROM runtime WHERE state='active';\n"""
 FIELDS = (
     "active",
@@ -52,6 +60,9 @@ FIELDS = (
     "blocker_commit",
     "blocker_wal",
     "blocker_commit_wal",
+    "blocker_idle_tx",
+    "blocker_idle_tx_5ms",
+    "blocker_active",
 )
 
 

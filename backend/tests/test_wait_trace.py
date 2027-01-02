@@ -49,6 +49,7 @@ def test_blockers_count_samples_and_require_same_session_for_commit_wal():
         lock_advisory=2,
         lock_transactionid=1,
         blocker_seen=2,
+        blocker_active=2,
         blocker_commit=1,
         blocker_wal=1,
     )
@@ -58,6 +59,7 @@ def test_blockers_count_samples_and_require_same_session_for_commit_wal():
         lock=1,
         lock_tuple=1,
         blocker_seen=1,
+        blocker_active=1,
         blocker_commit=1,
         blocker_wal=1,
         blocker_commit_wal=1,
@@ -82,7 +84,40 @@ def test_blockers_count_samples_and_require_same_session_for_commit_wal():
         "blocker_commit": 1,
         "blocker_wal": 1,
         "blocker_commit_wal": 0,
+        "blocker_idle_tx": 0,
+        "blocker_idle_tx_5ms": 0,
+        "blocker_active": 1,
     }
     assert result["before_drop"]["with_activity"]["blocker_commit_wal"] == 1
     assert result["before_drop"]["with_activity"]["lock_tuple"] == 1
     assert result["all"]["with_activity"]["blocker_seen"] == 2
+
+
+def test_idle_blockers_count_samples_and_can_coexist_with_active_blockers():
+    admitted = bytearray([1] * 80)
+    admitted[40] = 0
+    short = sample_counts(
+        active=1, lock=1, lock_advisory=1, blocker_seen=1, blocker_idle_tx=1
+    )
+    mixed = sample_counts(
+        active=4,
+        lock=3,
+        lock_advisory=3,
+        blocker_seen=3,
+        blocker_idle_tx=2,
+        blocker_idle_tx_5ms=1,
+        blocker_active=1,
+    )
+    result = summarize(
+        [(1.201, 1.204, 0.2, short), (1.334, 1.338, 0.5, mixed)],
+        1,
+        admitted,
+        100,
+    )
+    clean = result["nearby_clean"]["with_activity"]
+    assert clean["blocker_idle_tx"] == 1
+    assert clean["blocker_idle_tx_5ms"] == clean["blocker_active"] == 0
+    before = result["before_drop"]["with_activity"]
+    assert before["blocker_idle_tx"] == before["blocker_idle_tx_5ms"] == 1
+    assert before["blocker_active"] == 1
+    assert result["all"]["with_activity"]["blocker_idle_tx"] == 2

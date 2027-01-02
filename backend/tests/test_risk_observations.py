@@ -282,3 +282,30 @@ def test_local_observation_reuse_preserves_scores_order_and_cutoff(recurring):
     assert scorer.evaluate(history, probe) == scorer.evaluate(expected, probe)
     with pytest.raises(ValueError):
         _observations(rows + [(*base, "invalid")], NOW)
+
+
+@PG
+def test_projected_floats_match_exact_payment_source(session):
+    from decimal import Decimal
+
+    agent = uuid4().hex
+    amounts = [
+        Decimal("0.01"),
+        Decimal("0.10"),
+        Decimal("19.99"),
+        Decimal("123456789.23"),
+        Decimal("999999999999.98"),
+        Decimal("999999999999.99"),
+    ]
+    for i, amount in enumerate(amounts):
+        issue(session, purchase(agent, NOW - timedelta(seconds=i), amount), "mock")
+    history = AuditLogger(session).risk_history(agent, NOW)
+    assert [item.request.amount for item in history] == list(map(float, amounts))
+    assert (
+        session.scalars(
+            select(TransactionRecord.amount)
+            .where(TransactionRecord.agent_id == agent)
+            .order_by(TransactionRecord.id)
+        ).all()
+        == amounts
+    )
