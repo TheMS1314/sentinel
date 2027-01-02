@@ -48,7 +48,7 @@ from app.models.policy import TransactionRequest, Decision, HistoryItem
 def _attempt_count(interior):
     agent_id = bindparam("context_agent")
     lower, upper = bindparam("lower_stamp"), bindparam("upper_stamp")
-    # Both endpoints are inclusive. Only summarize whole interior minutes.
+    # Both endpoints are inclusive. Count every attempt, including blocks.
     event = TransactionRecord.requested_at_iso
 
     def count(*interval):
@@ -63,20 +63,24 @@ def _attempt_count(interior):
         return count(event >= lower, event <= upper)
     first_full, last_partial = bindparam("first_full"), bindparam("last_partial")
     minutes = attempt_minutes.c
-    middle = (
+    # Include the upper minute in the trigger-maintained totals. For a
+    # current authorization the indexed range beyond the cutoff is normally
+    # empty, even after a burst. Historical cutoffs must exclude later rows
+    # in that minute, but never rows tied with the cutoff.
+    through_upper_minute = (
         select(func.coalesce(func.sum(minutes.attempts), 0))
         .filter(
             minutes.agent_id == agent_id,
             minutes.minute >= first_full,
-            minutes.minute < last_partial,
+            minutes.minute <= last_partial,
         )
         .correlate(None)
         .scalar_subquery()
     )
     return (
         count(event >= lower, event < first_full)
-        + middle
-        + count(event >= last_partial, event <= upper)
+        + through_upper_minute
+        - count(event > upper, event < bindparam("next_minute"))
     )
 
 
@@ -563,11 +567,14 @@ class AuditLogger:
         )
         day = timestamp.date().isoformat()
         if use_payment_exposure(self.db):
-            interior = lower[:16] != upper[:16]
+            # At datetime.max there is no representable next minute. Use
+            # the same inclusive raw range as a single-minute window.
+            interior = lower[:16] != upper[:16] and upper[:16] != "9999-12-31T23:59"
             if interior:
                 params.update(
                     first_full=(start + timedelta(minutes=1)).isoformat()[:16],
                     last_partial=upper[:16],
+                    next_minute=(timestamp + timedelta(minutes=1)).isoformat()[:16],
                 )
             committed, count, history_exists = self.db.execute(
                 _CONTEXT[interior], dict(params, budget_day=day)
