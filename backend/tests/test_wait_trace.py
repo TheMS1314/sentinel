@@ -1,11 +1,16 @@
-from app.loadtest.wait_trace import summarize
+from app.loadtest.wait_trace import FIELDS, summarize
+
+
+def sample_counts(**counts):
+    assert counts.keys() <= set(FIELDS)
+    return tuple(counts.get(field, 0) for field in FIELDS)
 
 
 def test_windows_require_complete_round_trip_and_deduplicate_consecutive_drops():
     admitted = bytearray([1] * 80)
     admitted[40:42] = b"\0\0"
-    wal = (1, 1, 0, 0, 0)
-    lock = (1, 0, 1, 0, 0)
+    wal = sample_counts(active=1, wal=1)
+    lock = sample_counts(active=1, lock=1, lock_advisory=1)
     result = summarize(
         [
             (0.9, 0.95, 1, lock),
@@ -32,3 +37,52 @@ def test_no_matched_samples_is_not_a_zero_duration():
     for cohort in ("before_drop", "nearby_clean", "all"):
         assert result[cohort]["samples"] == 0
         assert result[cohort]["round_trip"]["p95_ms"] is None
+
+
+def test_blockers_count_samples_and_require_same_session_for_commit_wal():
+    admitted = bytearray([1] * 80)
+    admitted[40] = 0
+    separate = sample_counts(
+        active=5,
+        wal=1,
+        lock=3,
+        lock_advisory=2,
+        lock_transactionid=1,
+        blocker_seen=2,
+        blocker_commit=1,
+        blocker_wal=1,
+    )
+    same = sample_counts(
+        active=2,
+        wal=1,
+        lock=1,
+        lock_tuple=1,
+        blocker_seen=1,
+        blocker_commit=1,
+        blocker_wal=1,
+        blocker_commit_wal=1,
+    )
+    result = summarize(
+        [(1.201, 1.204, 0.2, separate), (1.334, 1.338, 0.5, same)],
+        1,
+        admitted,
+        100,
+    )
+    assert result["nearby_clean"]["with_activity"] == {
+        "active": 1,
+        "wal": 1,
+        "lock": 1,
+        "other_lwlock": 0,
+        "no_wait_event": 0,
+        "lock_advisory": 1,
+        "lock_transactionid": 1,
+        "lock_tuple": 0,
+        "lock_other": 0,
+        "blocker_seen": 1,
+        "blocker_commit": 1,
+        "blocker_wal": 1,
+        "blocker_commit_wal": 0,
+    }
+    assert result["before_drop"]["with_activity"]["blocker_commit_wal"] == 1
+    assert result["before_drop"]["with_activity"]["lock_tuple"] == 1
+    assert result["all"]["with_activity"]["blocker_seen"] == 2

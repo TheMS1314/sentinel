@@ -154,7 +154,7 @@ class PaymentRecord(Base):
     __tablename__ = "payments"
     __table_args__ = (Index("ix_payment_recovery", "state", "updated_at"),)
     request_id = Column(String, ForeignKey("transactions.request_id"), primary_key=True)
-    state = Column(String, default="pending", nullable=False, index=True)
+    state = Column(String, default="pending", nullable=False)
     amount_paise = Column(BigInteger, nullable=False)
     budget_day = Column(String, nullable=True)
     order_id = Column(String, unique=True, nullable=True)
@@ -513,7 +513,8 @@ class ApprovalDelivery(Base):
 
 
 from app.models.ledger_v1 import tables as ledger_tables
-from app.models.exposure_v1 import table as exposure_table, attempts_table
+from app.models.exposure_v1 import attempts_table
+from app.models.exposure_v2 import table as exposure_table
 from app.models.risk_observations_v1 import table as risk_observations_table
 
 _pg_metadata = Base.metadata if engine.dialect.name == "postgresql" else MetaData()
